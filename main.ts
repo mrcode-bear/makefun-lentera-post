@@ -1,5 +1,5 @@
 // Hand-in program for the flight game bounty: copies game/ and screenshots/
-// into the output directory and writes the dossier the judge reads.
+// into the output directory, then writes the dossier the judge reads.
 
 import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
