@@ -44,7 +44,10 @@ window.addEventListener('keydown', e => {
   handlePress(e.code);
 });
 window.addEventListener('keyup', e => keys.delete(e.code));
-window.addEventListener('blur', () => keys.clear());
+window.addEventListener('blur', () => {
+  keys.clear();
+  for (const k in touch) touch[k] = false;
+});
 
 function handlePress(code) {
   if (screen === 'menu') {
