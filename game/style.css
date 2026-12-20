@@ -1,0 +1,103 @@
+/* Lentera Post — page chrome. The game itself is one canvas; this file only
+   frames it, keeps it crisp on big screens, and offers touch pads on small
+   ones. No web fonts, no images, no network. */
+
+:root {
+  --ink: #eaf2ff;
+  --night: #060d1f;
+  --amber: #ffc46b;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background:
+    radial-gradient(1200px 600px at 70% -10%, #16305e 0%, transparent 60%),
+    radial-gradient(900px 500px at 15% 110%, #0d2b3a 0%, transparent 55%),
+    var(--night);
+  color: var(--ink);
+  font-family: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+}
+
+canvas#game {
+  width: min(100%, calc((100vh - 24px) * 16 / 9));
+  aspect-ratio: 16 / 9;
+  max-height: calc(100vh - 24px);
+  display: block;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 196, 107, 0.28);
+  box-shadow:
+    0 30px 80px rgba(0, 0, 0, 0.65),
+    0 0 0 6px rgba(10, 20, 44, 0.55),
+    0 0 90px rgba(255, 170, 60, 0.10);
+  background: #0a1730;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+canvas#game:focus { outline: 2px solid var(--amber); outline-offset: 3px; }
+canvas#game:focus:not(:focus-visible) { outline: none; }
+::selection { background: rgba(255, 196, 107, 0.35); }
+
+.fallback {
+  position: absolute;
+  inset: auto 0 24px 0;
+  text-align: center;
+  color: var(--amber);
+}
+
+/* Touch pads: hidden unless the pointer is coarse (phones / tablets). */
+#touch { display: none; }
+
+@media (pointer: coarse) {
+  #stage { padding: 0; }
+  canvas#game {
+    width: 100vw;
+    max-height: 100vh;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  #touch {
+    display: flex;
+    position: fixed;
+    inset: auto 0 0 0;
+    justify-content: space-between;
+    padding: 0 14px calc(14px + env(safe-area-inset-bottom));
+    pointer-events: none;
+  }
+  #touch .pad { display: flex; gap: 10px; align-items: flex-end; }
+  #touch .pad.right { flex-wrap: wrap; justify-content: flex-end; max-width: 46vw; }
+  #touch button {
+    pointer-events: auto;
+    min-width: 58px;
+    height: 58px;
+    padding: 0 12px;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 196, 107, 0.45);
+    background: rgba(8, 18, 40, 0.55);
+    color: var(--ink);
+    font: 700 15px/1 inherit;
+    letter-spacing: 0.06em;
+    backdrop-filter: blur(4px);
+    -webkit-tap-highlight-color: transparent;
+  }
+  #touch button:active { background: rgba(255, 170, 60, 0.35); }
+  #touch button.wide { min-width: 82px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  canvas#game { box-shadow: none; }
+}
