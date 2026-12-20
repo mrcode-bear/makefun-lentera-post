@@ -33,7 +33,8 @@ a five-island storm run through rain squalls.
   fuel / hull bars, wind readout and a chart inset of the whole route.
 - **Generated sound** — puttering piston engine, wind, rain, radio calls
   from the island keepers, drop chimes and landing thuds, all WebAudio.
-- **No libraries, no assets, no network.** Plain HTML/CSS/JS in `game/`.
+- **No libraries, no assets, no network.** Plain HTML/CSS/JS in `game/`,
+  split into world, audio, flight, render, HUD and main modules.
 
 ## Run it
 
