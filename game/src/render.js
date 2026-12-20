@@ -10,7 +10,7 @@
 
 const CAM = { x: 0, y: 60, z: -400, heading: 0, pitch: 0, roll: 0, mode: 0 };
 const CAM_NAMES = ['Chase', 'Cockpit', 'Nose', 'Orbit'];
-let VIEW = { w: 1280, h: 720, focal: 900 };
+const VIEW = { w: 1280, h: 720, focal: 900 };
 
 function updateCamera(dt, t) {
   const mode = CAM.mode;
@@ -355,7 +355,7 @@ function drawLighthouse(ctx, isl, t) {
     if (rel < -0.25) continue;
     const len = h * 7.5;
     const ex = p.x + Math.sin(a - CAM.heading) * len;
-    const ey = lampY + Math.sin(a * 0.0) * 0 + len * 0.055;
+    const ey = lampY + len * 0.055;
     const grad = ctx.createLinearGradient(p.x, lampY, ex, ey);
     grad.addColorStop(0, 'rgba(255,240,200,0.34)');
     grad.addColorStop(1, 'rgba(255,240,200,0)');
