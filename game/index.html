@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Lentera Post — Night Mail over the Archipelago</title>
+<meta name="description" content="A night-mail flight game: drop satchels to island lighthouses, ride the wind home, and land before the fuel runs dry. Pure canvas and WebAudio.">
+<meta name="theme-color" content="#060d1f">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23060d1f'/%3E%3Cpath d='M32 8 L40 44 L24 44 Z' fill='%23e8e2d2'/%3E%3Cpath d='M27 26 L37 26 L38.5 34 L25.5 34 Z' fill='%23c8543f'/%3E%3Ccircle cx='32' cy='15' r='5' fill='%23ffc46b'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="stage">
+  <canvas id="game" width="1280" height="720" aria-label="Lentera Post flight game canvas"></canvas>
+  <div id="touch" aria-hidden="true">
+    <div class="pad left">
+      <button data-k="left" title="Bank left">◀</button>
+      <button data-k="right" title="Bank right">▶</button>
+    </div>
+    <div class="pad right">
+      <button data-k="up" title="Climb">▲</button>
+      <button data-k="down" title="Descend">▼</button>
+      <button data-k="drop" class="wide" title="Drop satchel">DROP</button>
+      <button data-k="throttle" class="wide" title="Throttle">THR +</button>
+    </div>
+  </div>
+  <noscript><p class="fallback">Lentera Post needs JavaScript and canvas to fly.</p></noscript>
+</main>
+<script src="src/world.js"></script>
+<script src="src/audio.js"></script>
+<script src="src/flight.js"></script>
+<script src="src/render.js"></script>
+<script src="src/hud.js"></script>
+<script src="src/main.js"></script>
+</body>
+</html>
