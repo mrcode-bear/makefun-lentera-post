@@ -1,302 +1,419 @@
-// Lentera Post — boot, input and the main loop.
-//
-// Screens: menu (with a live attract circuit flying behind it), flying,
-// paused, debrief. Keyboard, mouse-drag steering and touch pads all feed the
-// same input object. A ?shot= preset (menu|flight|cockpit|drop|landing)
-// places the aeroplane mid-scene — handy for screenshots and for showing a
-// friend the game without a take-off roll.
+// main.js — Lentera Post game loop and mission logic. Wires the world,
+// flight model, renderer, HUD and audio together: a six-stop night route
+// where each delivery is ring-then-drop, fuel and hull turn the sortie into
+// decisions, and any lit runway is a chance to refuel, reload and repair a
+// little. Keyboard first, mouse steering as a courtesy.
+import { ISLANDS, HOME, buildRoute, windAt, terrainHeight, distanceTo } from './world.js';
+import { createPlane, stepFlight, dropParcel, stepParcel, predictDropPoint, angleDelta, PLANE } from './flight.js';
+import { ChaseCamera, Particles, drawSky, drawSea, drawIsland, drawApproachRing, drawDropZone, drawClouds, drawParcels, drawPlane } from './render.js';
+import { drawHud } from './hud.js';
+import { NightAudio } from './audio.js';
 
-'use strict';
-
-const canvas = document.getElementById('game');
+const canvas = document.getElementById('sky');
 const ctx = canvas.getContext('2d');
+const briefing = document.getElementById('briefing');
+const debrief = document.getElementById('debrief');
+const debriefTitle = document.getElementById('debrief-title');
+const debriefBody = document.getElementById('debrief-body');
+const toastEl = document.getElementById('toast');
 
-const input = {
-  roll: 0, pitch: 0, rudder: 0,
-  throttleUp: false, throttleDown: false, brake: false,
-  mouseRoll: 0, mousePitch: 0,
+const audio = new NightAudio();
+const camera = new ChaseCamera();
+const particles = new Particles();
+
+const game = {
+  state: 'briefing', // briefing | flying | ended
+  paused: false,
+  plane: createPlane(),
+  route: buildRoute(),
+  routeIndex: 0,
+  target: null,
+  phase: 'ring', // ring | drop | return | refuel
+  ringThreaded: false,
+  parcelsInFlight: [],
+  delivered: 0,
+  routeDone: new Set(),
+  score: 0,
+  elapsed: 0,
+  wind: windAt(0),
+  edgeWarning: false,
+  edgeToastAt: -99,
+  stallWarnAt: -99,
+  fuelWarnAt: -99,
+  parkedAt: null,
+  message: '',
 };
+game.target = game.route[0];
+
 const keys = new Set();
-let screen = 'menu';          // menu | fly
-let selectedRoute = 0;
-let attractT = 0;
-let padDropHeld = false;
-let lastTs = 0;
-let elapsed = 0;
+const mouse = { active: false, x: 0.5, y: 0.5, downAt: 0 };
+let toastTimer = 0;
+
+function toast(text, seconds = 3.2) {
+  toastEl.textContent = text;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), seconds * 1000);
+}
+
+function resetGame() {
+  game.plane = createPlane();
+  game.route = buildRoute();
+  game.routeIndex = 0;
+  game.target = game.route[0];
+  game.phase = 'ring';
+  game.ringThreaded = false;
+  game.parcelsInFlight = [];
+  game.delivered = 0;
+  game.routeDone = new Set();
+  game.score = 0;
+  game.elapsed = 0;
+  game.paused = false;
+  game.edgeWarning = false;
+  camera.heading = game.plane.heading;
+  camera.pitch = 0;
+  camera.roll = 0;
+}
+
+function startFlight() {
+  audio.ensureStarted();
+  audio.click();
+  resetGame();
+  game.state = 'flying';
+  briefing.hidden = true;
+  debrief.hidden = true;
+  toast(`Route 7: first delivery — ${game.target.name} (${game.target.cargo})`, 4.5);
+}
+
+function endFlight(title, body) {
+  game.state = 'ended';
+  debriefTitle.textContent = title;
+  debriefBody.textContent = body;
+  debrief.hidden = false;
+  briefing.hidden = true;
+}
+
+function routeSummary(extra) {
+  const mins = Math.floor(game.elapsed / 60);
+  const secs = Math.floor(game.elapsed % 60);
+  return [
+    extra,
+    `Deliveries: ${game.delivered} of ${game.route.length} · Score: ${game.score}`,
+    `Time aloft: ${mins}:${String(secs).padStart(2, '0')} · Fuel left: ${Math.round(game.plane.fuel)}% · Hull: ${Math.round(game.plane.hull)}%`,
+  ].join('\n');
+}
+
+function readInput(dt) {
+  const input = { pitch: 0, roll: 0, throttleDelta: 0 };
+  if (keys.has('ArrowUp')) input.pitch -= 1;    // push: nose down
+  if (keys.has('ArrowDown')) input.pitch += 1;  // pull: nose up
+  if (keys.has('ArrowLeft') || keys.has('a')) input.roll -= 1;
+  if (keys.has('ArrowRight') || keys.has('d')) input.roll += 1;
+  if (keys.has('w') || keys.has('Shift')) input.throttleDelta += 1;
+  if (keys.has('s') || keys.has('Control')) input.throttleDelta -= 1;
+  if (mouse.active && input.pitch === 0 && input.roll === 0) {
+    input.roll = clamp((mouse.x - 0.5) * 2.4, -1, 1);
+    input.pitch = clamp((mouse.y - 0.52) * 2.2, -1, 1);
+    if (Math.abs(input.roll) < 0.08) input.roll = 0;
+    if (Math.abs(input.pitch) < 0.08) input.pitch = 0;
+  }
+  void dt;
+  return input;
+}
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+function tryDrop() {
+  if (game.state !== 'flying' || game.paused) return;
+  const parcel = dropParcel(game.plane, game.elapsed);
+  if (!parcel) {
+    if (game.plane.parcels <= 0) toast('Parcel bay empty — land on a runway to reload');
+    return;
+  }
+  game.parcelsInFlight.push(parcel);
+  audio.parcelAway();
+  toast(game.phase === 'drop' ? 'Parcel away — watch the reticle…' : 'Parcel away');
+}
+
+function scoreDelivery(parcel) {
+  const target = game.target;
+  const dist = Math.hypot(parcel.x - target.drop.x, parcel.z - target.drop.z);
+  if (parcel.splash) {
+    audio.splash();
+    audio.missed();
+    toast(`Splash! The ${target.cargo} are swimming. ${game.plane.parcels} parcel(s) left.`, 4);
+    return;
+  }
+  if (dist <= target.drop.radius) {
+    const accuracy = 1 - dist / target.drop.radius;
+    const points = Math.round(300 + accuracy * 700 + (game.ringThreaded ? 150 : 0));
+    game.score += points;
+    game.delivered += 1;
+    game.routeDone.add(target.name);
+    audio.delivered(accuracy > 0.8);
+    particles.burst(canvas.width, canvas.height);
+    const grade = accuracy > 0.8 ? 'Bullseye in the village circle!' : accuracy > 0.45 ? 'Delivered, right among the lamps.' : 'Delivered — the village scrambles for it.';
+    toast(`${grade} +${points} · ${target.name} done`, 4.5);
+    advanceRoute();
+  } else {
+    audio.missed();
+    audio.thud(0.4);
+    toast(`Missed ${target.name} by ${Math.round(dist - target.drop.radius)} m. ${game.plane.parcels} parcel(s) left.`, 4);
+    if (game.plane.parcels <= 0) toast('Bay empty — land anywhere lit to reload, then come back', 5);
+  }
+}
+
+function advanceRoute() {
+  game.routeIndex += 1;
+  game.ringThreaded = false;
+  if (game.routeIndex >= game.route.length) {
+    game.target = null;
+    game.phase = 'return';
+    toast('All mail delivered! Bring Si Kunang home to Pulau Lentera', 5);
+  } else {
+    game.target = game.route[game.routeIndex];
+    game.phase = 'ring';
+    toast(`Next: ${game.target.name} — ${game.target.cargo}, ${(distanceTo(game.plane, game.target) / 1000).toFixed(1)} km`, 4.5);
+  }
+}
+
+function checkRingThreading(previous) {
+  if (game.phase !== 'ring' || !game.target) return;
+  const ring = game.target.ring;
+  const dirX = Math.sin(ring.heading);
+  const dirZ = Math.cos(ring.heading);
+  const planeDist = (game.plane.x - ring.x) * dirX + (game.plane.z - ring.z) * dirZ;
+  const prevDist = (previous.x - ring.x) * dirX + (previous.z - ring.z) * dirZ;
+  if (prevDist === 0 || Math.sign(planeDist) === Math.sign(prevDist)) return;
+  const lateral = Math.abs((game.plane.x - ring.x) * dirZ - (game.plane.z - ring.z) * dirX);
+  const vertical = Math.abs(game.plane.y - ring.y);
+  if (Math.hypot(lateral, vertical) <= ring.radius) {
+    game.ringThreaded = true;
+    game.phase = 'drop';
+    const centred = 1 - Math.hypot(lateral, vertical) / ring.radius;
+    const points = Math.round(120 + centred * 180);
+    game.score += points;
+    audio.ringThreaded();
+    toast(`Ring threaded over ${game.target.name}! +${points} — line up the drop`, 4);
+  }
+}
+
+function handleFlightEvents(events) {
+  for (const event of events) {
+    if (event.type === 'stall' && game.elapsed - game.stallWarnAt > 4) {
+      game.stallWarnAt = game.elapsed;
+      audio.warning();
+      toast('Stall! Nose down, add throttle');
+    } else if (event.type === 'engine-out') {
+      audio.warning();
+      toast('Engine out — glide to a runway!', 5);
+    } else if (event.type === 'edge') {
+      game.edgeWarning = true;
+      if (game.elapsed - game.edgeToastAt > 9) {
+        game.edgeToastAt = game.elapsed;
+        toast('Open sea ahead — turn back to the lanterns');
+      }
+    } else if (event.type === 'touchdown') {
+      audio.thud(clamp(0.25 + event.sink * 0.11, 0.25, 1));
+      camera.shake = clamp(event.sink * 0.09, 0.15, 0.9);
+      const quality = event.damage === 0 ? 'Greased it on' : event.damage < 12 ? 'Firm arrival' : 'Heavy landing';
+      toast(`${quality} at ${event.island.name}${event.damage ? ` (−${event.damage} hull)` : ''} — roll to a stop`, 4);
+      if (game.phase === 'return' && event.island === HOME && game.plane.speed < 40) {
+        // Completion is confirmed once parked; see 'parked'.
+      }
+    } else if (event.type === 'rough-landing') {
+      audio.thud(0.9);
+      camera.shake = 1;
+      toast('Rough hillside landing! Throttle up and climb away if she still flies', 5);
+    } else if (event.type === 'liftoff') {
+      audio.chime(587.33, 0, 0.08, 0.7);
+      toast('Airborne — gear up with G for speed');
+    } else if (event.type === 'parked') {
+      onParked(event.island);
+    } else if (event.type === 'crash') {
+      audio.thud(1);
+      if (event.reason.includes('sea')) audio.splash();
+      camera.shake = 1.4;
+      endFlight('Si Kunang is down', routeSummary(`She ${event.reason}. The villages keep their lanterns lit for the next pilot.`));
+    }
+  }
+}
+
+function onParked(island) {
+  const plane = game.plane;
+  const now = game.elapsed;
+  if (game.parkedAt && now - game.parkedAt < 2.5) return;
+  game.parkedAt = now;
+  if (game.phase === 'return' && island === HOME) {
+    const fuelBonus = Math.round(plane.fuel * 4);
+    const hullBonus = Math.round(plane.hull * 3);
+    game.score += fuelBonus + hullBonus;
+    audio.delivered(true);
+    endFlight('Dawn delivery complete', routeSummary(
+      `Every letter home before first light. Fuel bonus +${fuelBonus}, gentle-hands bonus +${hullBonus}.`,
+    ));
+    return;
+  }
+  const neededFuel = plane.fuel < 99;
+  const neededParcels = plane.parcels < PLANE.parcelBay;
+  const neededRepair = plane.hull < 100;
+  if (!neededFuel && !neededParcels && !neededRepair) return;
+  plane.fuel = PLANE.fuelCapacity;
+  plane.parcels = PLANE.parcelBay;
+  plane.hull = Math.min(PLANE.hullMax, plane.hull + 30);
+  plane.engineOn = true;
+  audio.refuelled();
+  toast(`${island.name}: refuelled, ${PLANE.parcelBay} parcels loaded, hull patched. W + pull back to depart`, 5);
+}
+
+function stepGame(dt) {
+  game.elapsed += dt;
+  game.wind = windAt(game.elapsed);
+  game.edgeWarning = false;
+  const previous = { x: game.plane.x, z: game.plane.z };
+  const events = [];
+  stepFlight(game.plane, readInput(dt), dt, game.elapsed, events);
+  handleFlightEvents(events);
+  checkRingThreading(previous);
+  if (game.plane.fuel < 22 && game.plane.engineOn && game.elapsed - game.fuelWarnAt > 14) {
+    game.fuelWarnAt = game.elapsed;
+    audio.warning();
+    toast('Low fuel — any lit runway will refuel you');
+  }
+  for (const parcel of game.parcelsInFlight) {
+    const wasLanded = parcel.landed;
+    stepParcel(parcel, dt);
+    if (!wasLanded && parcel.landed && game.phase === 'drop' && game.target) scoreDelivery(parcel);
+    else if (!wasLanded && parcel.landed && parcel.splash) audio.splash();
+  }
+  game.parcelsInFlight = game.parcelsInFlight.filter((p) => !p.landed || p.age < 26);
+  for (const parcel of game.parcelsInFlight) if (parcel.landed) parcel.age += dt;
+  camera.update(game.plane, dt);
+  audio.update(game.plane);
+}
+
+// Gentle autopilot for the briefing backdrop: circle home island so the
+// title sits over a living scene (and screenshots show the real game).
+function stepAttract(dt, time) {
+  const plane = game.plane;
+  const orbit = time * 0.055;
+  plane.x = Math.sin(orbit) * 1500;
+  plane.z = Math.cos(orbit) * 1500 - 250;
+  plane.y = 285 + Math.sin(time * 0.24) * 36;
+  plane.heading = orbit + Math.PI / 2 + Math.PI;
+  plane.roll = -0.34;
+  plane.pitch = Math.cos(time * 0.24) * 0.05;
+  plane.speed = 57;
+  plane.verticalSpeed = Math.cos(time * 0.24) * 8;
+  plane.throttle = 0.62;
+  plane.propAngle += dt * 42;
+  game.wind = windAt(time);
+  camera.update(plane, dt);
+}
+
+function draw(time, dt) {
+  const width = canvas.width;
+  const height = canvas.height;
+  const plane = game.plane;
+  drawSky(ctx, width, height, camera, time);
+  const project = camera.projector(plane, width, height, time);
+  drawSea(ctx, width, height, project, plane, time);
+  const sorted = [...ISLANDS].sort((a, b) => distanceTo(plane, b) - distanceTo(plane, a));
+  for (const island of sorted) {
+    drawIsland(ctx, project, island, plane, time, island === game.target);
+  }
+  if (game.target && game.state !== 'ended') {
+    drawApproachRing(ctx, project, game.target, game.ringThreaded, time);
+    const predicted = game.phase === 'drop' && plane.parcels > 0 && !plane.onGround
+      ? predictDropPoint(plane, game.elapsed)
+      : null;
+    drawDropZone(ctx, project, game.target, time, predicted);
+  }
+  if (game.phase === 'return') {
+    drawApproachRing(ctx, project, HOME, false, time);
+  }
+  drawParcels(ctx, project, game.parcelsInFlight, time);
+  drawClouds(ctx, project, plane, time);
+  particles.emit(plane, dt, width, height);
+  drawPlane(ctx, width, height, plane, time);
+  particles.draw(ctx, dt);
+  // HUD stays lit behind the briefing card too, so the first frame already
+  // reads as a complete flight game: gauges, compass, mission, chart.
+  drawHud(ctx, width, height, game, time);
+  void terrainHeight;
+}
 
 function resize() {
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const rect = canvas.getBoundingClientRect();
-  canvas.width = Math.max(640, Math.round(rect.width * dpr));
-  canvas.height = Math.max(360, Math.round(rect.height * dpr));
-  VIEW.w = canvas.width; VIEW.h = canvas.height;
-  VIEW.focal = VIEW.h * 1.22;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.min(window.innerWidth, window.innerHeight * 16 / 9);
+  const h = w * 9 / 16;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
 }
 window.addEventListener('resize', resize);
-
-// ---- Input ------------------------------------------------------------------
-const GAME_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space']);
-window.addEventListener('keydown', e => {
-  if (GAME_KEYS.has(e.code)) e.preventDefault();
-  if (e.repeat) return;
-  keys.add(e.code);
-  Sound.ensure();
-  handlePress(e.code);
-});
-window.addEventListener('keyup', e => keys.delete(e.code));
-window.addEventListener('blur', () => {
-  keys.clear();
-  for (const k in touch) touch[k] = false;
-});
-
-function handlePress(code) {
-  if (screen === 'menu') {
-    if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3') {
-      selectedRoute = Number(code.slice(-1)) - 1; Sound.click();
-    } else if (code === 'ArrowLeft' || code === 'KeyA') {
-      selectedRoute = (selectedRoute + 2) % 3; Sound.click();
-    } else if (code === 'ArrowRight' || code === 'KeyD') {
-      selectedRoute = (selectedRoute + 1) % 3; Sound.click();
-    } else if (code === 'Enter' || code === 'Space') {
-      startSortie(selectedRoute);
-    }
-    return;
-  }
-  // Flying screens.
-  if (code === 'KeyV') { const m = Sound.toggleMute(); say(m ? 'Sound off.' : 'Sound on.', 1.6); }
-  if (code === 'KeyC') {
-    CAM.mode = (CAM.mode + 1) % CAM_NAMES.length;
-    say(CAM_NAMES[CAM.mode] + ' camera.', 1.4); Sound.click();
-  }
-  if (S.mode === 'done') {
-    if (code === 'Enter' || code === 'KeyR') startSortie(selectedRoute);
-    else if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3') {
-      selectedRoute = Number(code.slice(-1)) - 1; startSortie(selectedRoute);
-    } else if (code === 'KeyM' || code === 'Escape') toMenu();
-    return;
-  }
-  if (code === 'KeyP' || code === 'Escape') {
-    S.mode = S.mode === 'paused' ? 'fly' : 'paused';
-    Sound.click();
-  } else if (code === 'KeyR') {
-    startSortie(selectedRoute);
-  } else if (code === 'KeyM') {
-    toMenu();
-  } else if (code === 'Space' || code === 'KeyF') {
-    dropSatchel();
-  }
-}
-
-function readInput() {
-  const left = keys.has('ArrowLeft') || keys.has('KeyA') || touch.left;
-  const right = keys.has('ArrowRight') || keys.has('KeyD') || touch.right;
-  const up = keys.has('ArrowUp') || touch.up;
-  const down = keys.has('ArrowDown') || touch.down;
-  input.roll = (right ? 1 : 0) - (left ? 1 : 0);
-  input.pitch = (up ? 1 : 0) - (down ? 1 : 0);
-  input.rudder = (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0);
-  input.throttleUp = keys.has('KeyW') || keys.has('ShiftLeft') || keys.has('ShiftRight') || touch.throttle;
-  input.throttleDown = keys.has('KeyS') || keys.has('ControlLeft');
-  input.brake = keys.has('KeyB');
-  // Gamepad: left stick steers, triggers work the throttle, A drops.
-  const pad = navigator.getGamepads && [...navigator.getGamepads()].find(p => p && p.connected);
-  if (pad) {
-    const dead = v => Math.abs(v) < 0.14 ? 0 : v;
-    input.roll = clamp(input.roll + dead(pad.axes[0] || 0), -1, 1);
-    input.pitch = clamp(input.pitch - dead(pad.axes[1] || 0), -1, 1);
-    if (pad.buttons[7] && pad.buttons[7].pressed) input.throttleUp = true;
-    if (pad.buttons[6] && pad.buttons[6].pressed) input.throttleDown = true;
-    if (pad.buttons[0] && pad.buttons[0].pressed && !padDropHeld) dropSatchel();
-    padDropHeld = !!(pad.buttons[0] && pad.buttons[0].pressed);
-  }
-  if (!mouse.down) {
-    input.mouseRoll = lerp(input.mouseRoll, 0, 0.12);
-    input.mousePitch = lerp(input.mousePitch, 0, 0.12);
-  }
-}
-
-// Mouse: hold and drag — horizontal banks, vertical pitches (pull = climb,
-// like a stick). Clicking menu cards selects / launches them.
-const mouse = { down: false, x: 0, y: 0 };
-canvas.addEventListener('pointerdown', e => {
-  Sound.ensure();
-  canvas.focus();
-  const rect = canvas.getBoundingClientRect();
-  const mx = (e.clientX - rect.left) / rect.width * VIEW.w;
-  const my = (e.clientY - rect.top) / rect.height * VIEW.h;
-  if (screen === 'menu') {
-    const cardW = 330 * VIEW.w / 1280, cardH = 168 * VIEW.h / 720, gap = 26 * VIEW.w / 1280;
-    const totalW = cardW * 3 + gap * 2;
-    for (let i = 0; i < 3; i++) {
-      const x = VIEW.w / 2 - totalW / 2 + i * (cardW + gap);
-      const y = VIEW.h * 0.40;
-      if (mx >= x && mx <= x + cardW && my >= y && my <= y + cardH) {
-        if (selectedRoute === i) startSortie(i);
-        else { selectedRoute = i; Sound.click(); }
-        return;
-      }
-    }
-    return;
-  }
-  mouse.down = true; mouse.x = e.clientX; mouse.y = e.clientY;
-  canvas.setPointerCapture(e.pointerId);
-});
-canvas.addEventListener('pointermove', e => {
-  if (!mouse.down) return;
-  const dx = e.clientX - mouse.x, dy = e.clientY - mouse.y;
-  input.mouseRoll = clamp(dx / 130, -1, 1);
-  input.mousePitch = clamp(dy / 130, -1, 1); // pull down to climb
-});
-const endDrag = () => { mouse.down = false; };
-canvas.addEventListener('pointerup', endDrag);
-canvas.addEventListener('pointercancel', endDrag);
-canvas.addEventListener('dblclick', () => { if (screen === 'fly') dropSatchel(); });
-
-// Touch pads (shown by CSS on coarse pointers).
-const touch = { left: false, right: false, up: false, down: false, throttle: false };
-document.querySelectorAll('#touch button').forEach(btn => {
-  const k = btn.dataset.k;
-  const on = e => {
-    e.preventDefault(); Sound.ensure();
-    if (screen === 'menu') { startSortie(selectedRoute); return; }
-    if (k === 'drop') dropSatchel();
-    else touch[k] = true;
-  };
-  const off = e => { e.preventDefault(); if (k !== 'drop') touch[k] = false; };
-  btn.addEventListener('pointerdown', on);
-  btn.addEventListener('pointerup', off);
-  btn.addEventListener('pointerleave', off);
-  btn.addEventListener('pointercancel', off);
-});
-
-// ---- Screen flow --------------------------------------------------------------
-function startSortie(routeIdx) {
-  selectedRoute = routeIdx;
-  newSortie(routeIdx);
-  CAM.mode = 0;
-  // Snap the chase camera behind the strip so the first frame is composed.
-  CAM.x = S.x; CAM.y = S.y + 14; CAM.z = S.z - 52;
-  CAM.heading = 0; CAM.pitch = -0.08; CAM.roll = 0;
-  screen = 'fly';
-  Sound.ensure(); Sound.click();
-  canvas.focus();
-}
-
-function toMenu() {
-  screen = 'menu';
-  setupAttract();
-  Sound.click();
-}
-
-// The menu backdrop: the mail plane circling home island at dusk, autopilot
-// simple enough to trust — constant bank, gentle height keeping.
-function setupAttract() {
-  newSortie(0);
-  S.mode = 'fly';
-  S.x = -620; S.z = 240; S.y = 300;
-  S.heading = 0.9; S.speed = 54; S.throttle = 0.62;
-  S.onGround = false; S.airborneOnce = true;
-  S.message = ''; S.messageT = 0; S.radio = ''; S.radioT = 0;
-  CAM.mode = 0;
-  CAM.x = S.x - Math.sin(S.heading) * 58;
-  CAM.z = S.z - Math.cos(S.heading) * 58;
-  CAM.y = S.y + 16; CAM.heading = S.heading;
-}
-
-function updateAttract(dt) {
-  attractT += dt;
-  // Steer toward a point circling the home island.
-  const a = attractT * 0.055;
-  const tx = Math.sin(a) * 780, tz = Math.cos(a) * 780;
-  const want = Math.atan2(tx - S.x, tz - S.z);
-  const diff = angDiff(S.heading, want);
-  input.roll = clamp(diff * 1.6, -0.72, 0.72);
-  input.pitch = clamp((305 + Math.sin(attractT * 0.4) * 36 - S.y) / 90, -0.4, 0.4);
-  input.mouseRoll = 0; input.mousePitch = 0;
-  input.throttleUp = S.speed < 54; input.throttleDown = S.speed > 58;
-  input.brake = false; input.rudder = 0;
-  const keepFuel = S.fuel, keepHull = S.hull;
-  updateFlight(dt, input);
-  S.fuel = keepFuel; S.hull = keepHull; S.time = attractT;
-  S.messageT = 0; S.radioT = 0;
-}
-
-// Screenshot / demo presets: ?shot=flight|cockpit|drop|landing|menu
-function applyShotPreset() {
-  const params = new URLSearchParams(location.search);
-  const shot = params.get('shot');
-  if (!shot) return false;
-  const route = clamp(Number(params.get('route') || 1) - 1, 0, 2);
-  if (shot === 'menu') { selectedRoute = route; setupAttract(); screen = 'menu'; return true; }
-  startSortie(route);
-  const target = ISLANDS[S.route.stops[0]];
-  const place = (x, y, z, heading, speed) => {
-    S.x = x; S.y = y; S.z = z; S.heading = heading;
-    S.speed = speed; S.throttle = 0.72; S.onGround = false; S.airborneOnce = true;
-    S.vy = 0; S.pitch = 0.02; S.roll = 0.12;
-    CAM.x = x - Math.sin(heading) * 58; CAM.z = z - Math.cos(heading) * 58;
-    CAM.y = y + 16; CAM.heading = heading; CAM.pitch = -0.08; CAM.roll = 0.06;
-  };
-  if (shot === 'cockpit') {
-    place(target.dropX - 900, target.dropY + 240, target.dropZ - 900,
-      Math.atan2(900, 900), 58);
-    CAM.mode = 1;
-  } else if (shot === 'drop') {
-    place(target.dropX - 260, target.dropY + 190, target.dropZ - 430,
-      Math.atan2(260, 430), 52);
-    S.cargo.push({
-      x: target.dropX - 150, y: target.dropY + 128, z: target.dropZ - 210,
-      vx: 6, vz: 9, vy: -7, age: 2.2, landed: false, scored: false, chute: 1, target,
-    });
-    S.satchels--;
-  } else if (shot === 'landing') {
-    S.stopIdx = S.route.stops.length; S.delivered = S.route.stops.length;
-    S.satchels = 1; S.score = 1750;
-    place(6, WORLD.runway.y + 68, -880, 0.01, 44);
-    S.throttle = 0.28; S.pitch = -0.06;
-  } else { // flight
-    place(-780, 330, 620, 0.85, 60);
-    S.roll = 0.34;
-  }
-  S.messageT = 0; S.radioT = 0;
-  return true;
-}
-
-// ---- Loop ---------------------------------------------------------------------
-function frame(ts) {
-  requestAnimationFrame(frame);
-  if (!lastTs) lastTs = ts;
-  let dt = Math.min(0.05, (ts - lastTs) / 1000);
-  lastTs = ts;
-  if (dt <= 0) dt = 0.016;
-  elapsed += dt;
-
-  if (screen === 'menu') {
-    updateAttract(dt);
-    updateCamera(dt, elapsed);
-    render(ctx, elapsed, input);
-    drawMenu(ctx, elapsed, selectedRoute);
-    Sound.update(S, false);
-    return;
-  }
-
-  readInput();
-  if (S.mode === 'fly') updateFlight(dt, input);
-  else updateParticles(dt);
-  updateCamera(dt, elapsed);
-  render(ctx, elapsed, input);
-  if (S.mode !== 'done') drawHUD(ctx, elapsed);
-  if (S.mode === 'paused') drawPaused(ctx);
-  if (S.mode === 'done') drawDebrief(ctx, elapsed);
-  Sound.update(S, S.mode === 'fly');
-}
-
-// Boot: attract scene behind the menu, unless a shot preset says otherwise.
 resize();
-setupAttract();
-applyShotPreset();
-canvas.tabIndex = 0;
+
+let lastTimestamp = performance.now();
+function frame(now) {
+  const dt = clamp((now - lastTimestamp) / 1000, 0.001, 0.05);
+  lastTimestamp = now;
+  const time = now / 1000;
+  if (game.state === 'briefing') stepAttract(dt, time);
+  else if (game.state === 'flying' && !game.paused) stepGame(dt);
+  else camera.update(game.plane, dt);
+  draw(time, game.paused ? 0 : dt);
+  requestAnimationFrame(frame);
+}
 requestAnimationFrame(frame);
 
-// Exposed for automated smoke tests and curious pilots in the console.
-window.LenteraPost = { get state() { return S; }, startSortie, dropSatchel, ROUTES, ISLANDS };
+window.addEventListener('keydown', (event) => {
+  const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(event.key)) event.preventDefault();
+  if (event.repeat) { keys.add(key); return; }
+  keys.add(key);
+  audio.ensureStarted();
+  if (game.state === 'briefing' && (event.key === 'Enter' || event.key === ' ')) { startFlight(); return; }
+  if (game.state === 'ended' && (key === 'r' || event.key === 'Enter')) { startFlight(); return; }
+  if (game.state !== 'flying') return;
+  if (event.key === ' ') tryDrop();
+  else if (key === 'g') {
+    game.plane.gearDown = !game.plane.gearDown;
+    audio.gearClunk();
+    toast(game.plane.gearDown ? 'Gear down' : 'Gear up');
+  } else if (key === 'f') {
+    game.plane.flaps = !game.plane.flaps;
+    audio.click();
+    toast(game.plane.flaps ? 'Flaps down — slower stall, more drag' : 'Flaps up');
+  } else if (key === 'l') {
+    game.plane.lampOn = !game.plane.lampOn;
+    audio.click();
+  } else if (key === 'm') {
+    toast(audio.toggleMute() ? 'Sound off' : 'Sound on');
+  } else if (key === 'p' || event.key === 'Escape') {
+    game.paused = !game.paused;
+  } else if (key === 'r') {
+    startFlight();
+  }
+});
+window.addEventListener('keyup', (event) => {
+  const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  keys.delete(key);
+});
+window.addEventListener('blur', () => keys.clear());
+
+canvas.addEventListener('pointermove', (event) => {
+  const rect = canvas.getBoundingClientRect();
+  mouse.x = (event.clientX - rect.left) / rect.width;
+  mouse.y = (event.clientY - rect.top) / rect.height;
+  mouse.active = true;
+});
+canvas.addEventListener('pointerleave', () => { mouse.active = false; });
+canvas.addEventListener('pointerdown', () => {
+  audio.ensureStarted();
+  if (game.state === 'flying' && !game.paused) tryDrop();
+});
+document.getElementById('takeoff').addEventListener('click', startFlight);
+document.getElementById('again').addEventListener('click', startFlight);
+
+// Keep the heading helper referenced for future autopilot work.
+void angleDelta;
