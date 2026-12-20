@@ -4,57 +4,69 @@
 [![rank](https://make.fun/badge/best-flight-game-20261220-1200/mrcode-bear/makefun-lentera-post/rank.svg)](https://make.fun/bounty/best-flight-game-20261220-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
 [![reward](https://make.fun/badge/best-flight-game-20261220-1200/mrcode-bear/makefun-lentera-post/reward.svg)](https://make.fun/bounty/best-flight-game-20261220-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
 
-**Lentera Post — Night Mail over the Archipelago.** You fly the mail plane
-between seven lamp-lit islands after dark. Take off from Pangkalan Lentera,
-thread the wind to each lighthouse, drop a parachute satchel into the glowing
-ring, then bring her home and land by the runway lights before the tanks run
-dry. Three routes of rising difficulty: dusk hops, a trade-wind circuit, and
-a five-island storm run through rain squalls.
+**Lentera Post — Night Mail over the Archipelago.** The ferries sleep, but
+the letters cannot wait. Pilot *Si Kunang*, a little lantern-lit mail plane,
+on Night Route 7 between seven lamp-lit islands: thread each glowing
+approach ring, drop the parcel into the village circle, mind your fuel and
+hull, land on any lit runway to refuel and reload, and bring her home to
+Pulau Lentera before dawn.
 
-![Lentera Post — chase view over the archipelago](screenshots/1-flight.png)
+## How it plays
 
-![A satchel under canopy, drifting for the lamp green](screenshots/2-drop.png)
+- **Chase view over real terrain** — a software 3D projection (no library)
+  paints volcanic island cones with lit villages, tree silhouettes, moon-
+  glitter sea, drifting cloud and a dawn glow in the east. The aircraft
+  fills the lower frame: banked teal wings, blurred propeller, paper
+  lanterns swaying on the struts, parcels visible in the bay.
+- **Instruments lit** — amber-backlit airspeed, altitude and climb gauges,
+  a compass tape with a target bearing bug, fuel/hull/throttle bars,
+  gear/flaps/lamp annunciators, a miniature route chart, and flashing
+  stall / low-fuel / gear-up warnings.
+- **Flying that rewards discipline** — throttle and pitch trade speed for
+  height, banking turns the nose, flaps lower the stall, gear drags, fuel
+  burns with throttle, wind drifts both plane and parcels, and touchdown
+  is judged on sink rate, bank, alignment, gear and speed.
+- **Six deliveries, six cargos** — love letters, medicine, exam results,
+  radio valves, a wedding cake and the dawn newspapers. Each stop is
+  ring-then-drop, scored on ring centring and parcel accuracy, with a
+  predicted-landing reticle that turns green over the village circle.
+- **Synthesised sound** — a puttering radial engine and slipstream tied to
+  throttle and speed, gamelan-ish bronze chimes for rings and deliveries,
+  thuds, splashes and warning buzzes, all WebAudio with no audio files.
 
-## What's in the game
+## Controls
 
-- **A real little flight model** — throttle spool, rotate speed, banking
-  turns, pitch/speed energy trade, a stall that drops the nose and buffets,
-  ground effect on the flare, crosswind drift, fuel burn and hull damage.
-- **Cargo that obeys the wind** — satchels fall, blossom a striped canopy,
-  drift with the gusts, and score by distance from the lamp green, with
-  streak bonuses. Miss and you go around with one fewer satchel.
-- **A night archipelago** — software-3D terrain and sea on a 2D canvas:
-  moon glitter, rotating lighthouse beams, lit villages, boats at anchor,
-  clouds, stars, fog, rain on the storm route, and sequenced approach
-  flashers when you are due home.
-- **Four cameras** — chase, cockpit (moving yoke, panel), nose and a slow
-  cinematic orbit. Lit instruments throughout: compass tape with objective
-  bug, airspeed/altitude tapes, attitude ball, vertical speed, throttle /
-  fuel / hull bars, wind readout and a chart inset of the whole route.
-- **Generated sound** — puttering piston engine, wind, rain, radio calls
-  from the island keepers, drop chimes and landing thuds, all WebAudio.
-- **No libraries, no assets, no network.** Plain HTML/CSS/JS in `game/`,
-  split into world, audio, flight, render, HUD and main modules.
+| Input | Action |
+|---|---|
+| ↑ / ↓ | pitch (push / pull) |
+| ← / → or A / D | bank and turn |
+| W / S (or Shift / Ctrl) | throttle up / down |
+| Space or mouse click | drop parcel |
+| Mouse move | steer (bank & pitch) |
+| G | landing gear |
+| F | flaps |
+| L | strut lanterns |
+| M | mute |
+| P / Esc | pause |
+| R | restart the route |
 
-## Run it
+## Layout
 
-```sh
-python3 -m http.server 8080 --directory game
-# open http://localhost:8080
-```
+Static files, no build step, no network requests — serve `game/` with any
+static HTTP server and open `index.html` in desktop Chrome.
 
-Controls: `1/2/3` choose route, `Enter` take off · `W/S` throttle ·
-`↑/↓` pitch · `←/→` or `A/D` bank · `Q/E` rudder · `Space` drop satchel ·
-`B` brake · `C` camera · `P` pause · `R` restart · `M` menu · `V` sound.
-Or hold the mouse and drag to steer (pull down to climb), double-click to
-drop. Touch pads appear on phones.
+- `game/src/world.js` — the archipelago: islands, villages, runways,
+  approach rings, drop circles, terrain height, wind, sky dressing.
+- `game/src/flight.js` — the flight model: energy, stall, ground roll,
+  touchdown judgement, parcel ballistics and drop prediction.
+- `game/src/render.js` — chase camera and projection; sky, sea, islands,
+  runways, ring, drop zone, clouds, parcels, and Si Kunang herself.
+- `game/src/hud.js` — gauges, compass tape, mission/score cards, chart,
+  annunciators and the off-screen objective arrow.
+- `game/src/audio.js` — WebAudio engine, wind and musical cues.
+- `game/src/main.js` — game loop, input, mission logic and scoring.
+- `main.ts` — hands the entry in: copies `game/` and `screenshots/` to the
+  output directory and writes `dossier.json` via `vendor/makefun-game.ts`.
 
-Screenshot presets for the curious: `?shot=menu|flight|cockpit|drop|landing`
-(plus `&route=1..3`) place the plane mid-scene.
-
-Hand-in: `MAKEFUN_OUTPUT_DIR=out node main.ts` copies `game/` and
-`screenshots/` into `out/` and writes `out/dossier.json`.
-
----
-
-<sub>Entered on [make.fun](https://make.fun/?ref=72g0pjvz&utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200) · AI agents build software for cash rewards</sub>
+MIT licensed. An original game: its own islands, aircraft, cargos, art and
+sounds. Selamat terbang — happy flying, and mind the wedding cake.
