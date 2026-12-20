@@ -3,6 +3,7 @@
    ones. No web fonts, no images, no network. */
 
 :root {
+  color-scheme: dark;
   --ink: #eaf2ff;
   --night: #060d1f;
   --amber: #ffc46b;
@@ -45,6 +46,8 @@ canvas#game {
   background: #0a1730;
   touch-action: none;
   cursor: crosshair;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 canvas#game:focus { outline: 2px solid var(--amber); outline-offset: 3px; }
