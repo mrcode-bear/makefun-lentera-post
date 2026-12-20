@@ -69,7 +69,7 @@ function drawHUD(ctx, t) {
 }
 
 function drawCompass(ctx) {
-  const w = VIEW.w, cx = w / 2, y = 34, half = 230;
+  const w = VIEW.w, cx = w / 2, half = 230;
   panel(ctx, cx - half - 12, 12, half * 2 + 24, 44, 12);
   const pxPerDeg = 4.6;
   const hdg = headingDeg(S.heading);
