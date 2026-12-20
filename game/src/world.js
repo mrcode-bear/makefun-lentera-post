@@ -22,7 +22,7 @@ const angDiff = (a, b) => {
 };
 const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
 
-// Deterministic RNG so the islands never reshuffle between visits.
+// Deterministic RNG (mulberry32) so the islands never reshuffle between visits.
 function mulberry(seed) {
   let s = seed >>> 0;
   return () => {
