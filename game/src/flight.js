@@ -287,7 +287,7 @@ function updateFlight(dt, input) {
 
   updateCargo(dt);
   updateParticles(dt);
-  checkGroundContact(groundHere);
+  checkGroundContact();
 }
 
 function updateParticles(dt) {
