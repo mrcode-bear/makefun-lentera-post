@@ -1,689 +1,783 @@
-// Lentera Post — renderer.
-//
-// A small software 3D pipeline on a 2D canvas: yaw/pitch/roll camera,
-// painter-sorted terrain quads, billboarded villages and palms, and a
-// hand-drawn mail plane for the chase view. Night is the point — gradient
-// sky, a moon with a glitter path on the sea, lit windows, rotating
-// lighthouse beams, runway edge lights and fog that eats the far islands.
+// render.js — paints the night. A software 3D projection (no library):
+// the camera rides behind and above Si Kunang, islands are shaded polygon
+// cones with lit villages, runways carry rows of lamps, the approach ring
+// glows ahead, and the plane itself is drawn large in frame — banked wings,
+// blurred propeller, paper lanterns on the struts, parcels in the bay.
+import { ISLANDS, STARS, MOON, CLOUDS, GLINTS, coastRadius, terrainHeight } from './world.js';
 
-'use strict';
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-const CAM = { x: 0, y: 60, z: -400, heading: 0, pitch: 0, roll: 0, mode: 0 };
-const CAM_NAMES = ['Chase', 'Cockpit', 'Nose', 'Orbit'];
-const VIEW = { w: 1280, h: 720, focal: 900 };
-
-function updateCamera(dt, t) {
-  const mode = CAM.mode;
-  let tx, ty, tz, th, tp, tr;
-  const fwdX = Math.sin(S.heading), fwdZ = Math.cos(S.heading);
-  if (mode === 1) {            // cockpit: at the pilot's eyes
-    tx = S.x + fwdX * 3; tz = S.z + fwdZ * 3; ty = S.y + 2.6;
-    th = S.heading; tp = S.pitch * 0.92; tr = S.roll * 0.9;
-  } else if (mode === 2) {     // nose: low and fast, no airframe
-    tx = S.x + fwdX * 9; tz = S.z + fwdZ * 9; ty = S.y + 1.2;
-    th = S.heading; tp = S.pitch; tr = S.roll;
-  } else if (mode === 3) {     // orbit: slow cinematic circle
-    const a = S.heading + Math.sin(t * 0.16) * 1.15;
-    tx = S.x - Math.sin(a) * 62; tz = S.z - Math.cos(a) * 62; ty = S.y + 17;
-    th = Math.atan2(S.x - tx, S.z - tz); tp = -0.16; tr = S.roll * 0.25;
-  } else {                     // chase: behind and above, lags in turns
-    const back = S.onGround ? 46 : 58, up = S.onGround ? 13 : 16;
-    tx = S.x - fwdX * back; tz = S.z - fwdZ * back; ty = S.y + up;
-    th = S.heading; tp = S.pitch * 0.55 - 0.10; tr = S.roll * 0.55;
+// Camera basis from the plane's heading/pitch/roll, smoothed so the view
+// lags the airframe a little and never fights the pilot.
+export class ChaseCamera {
+  constructor() {
+    this.heading = 0;
+    this.pitch = 0;
+    this.roll = 0;
+    this.shake = 0;
   }
-  const k = mode === 0 || mode === 3 ? 1 - Math.exp(-dt * 4.2) : 1;
-  CAM.x = lerp(CAM.x, tx, k); CAM.y = lerp(CAM.y, ty, k); CAM.z = lerp(CAM.z, tz, k);
-  CAM.heading += angDiff(CAM.heading, th) * (mode === 0 ? 1 - Math.exp(-dt * 3.4) : 1);
-  CAM.pitch = lerp(CAM.pitch, tp, mode === 0 ? 1 - Math.exp(-dt * 3.4) : 1);
-  CAM.roll = lerp(CAM.roll, tr, mode === 0 ? 1 - Math.exp(-dt * 3.4) : 1);
-  // Never let the camera sink into a hillside.
-  const floor = Math.max(0, heightAt(CAM.x, CAM.z)) + 3.5;
-  if (CAM.y < floor) CAM.y = floor;
-  // Buffet and impact shake live in the camera, not the aeroplane.
-  const shakeAmp = S.buffet * 0.012 + S.shake * 0.03;
-  if (shakeAmp > 0.0005) {
-    CAM.pitch += (Math.random() - 0.5) * shakeAmp;
-    CAM.roll += (Math.random() - 0.5) * shakeAmp * 1.4;
+  update(plane, dt) {
+    const k = 1 - Math.exp(-dt * 3.4);
+    let dh = plane.heading - this.heading;
+    while (dh > Math.PI) dh -= Math.PI * 2;
+    while (dh < -Math.PI) dh += Math.PI * 2;
+    this.heading += dh * k;
+    this.pitch += (plane.pitch * 0.72 - this.pitch) * k;
+    this.roll += (plane.roll * 0.42 - this.roll) * k;
+    this.shake = Math.max(0, this.shake - dt * 2.2);
   }
-}
-
-// Project a world point. Returns {x, y, z(depth), s(scale)} or null behind.
-function project(x, y, z) {
-  const dx = x - CAM.x, dy = y - CAM.y, dz = z - CAM.z;
-  const sh = Math.sin(CAM.heading), ch = Math.cos(CAM.heading);
-  const right = dx * ch - dz * sh;
-  const fwd = dx * sh + dz * ch;
-  const cp = Math.cos(CAM.pitch), sp = Math.sin(CAM.pitch);
-  const up = dy * cp - fwd * sp;
-  const depth = dy * sp + fwd * cp;
-  if (depth < 2.5) return null;
-  const cr = Math.cos(CAM.roll), sr = Math.sin(CAM.roll);
-  const rx = right * cr - up * sr;
-  const ry = right * sr + up * cr;
-  const s = VIEW.focal / depth;
-  return { x: VIEW.w / 2 + rx * s, y: VIEW.h / 2 - ry * s, z: depth, s };
-}
-
-// Colour helpers: mix two [r,g,b] triples, emit a css string.
-function mixc(a, b, t) {
-  return `rgb(${Math.round(lerp(a[0], b[0], t))},${Math.round(lerp(a[1], b[1], t))},${Math.round(lerp(a[2], b[2], t))})`;
-}
-const FOG = [16, 30, 58];
-function fogged(rgb, depth, dark) {
-  const t = clamp(1 - Math.exp(-depth / 3400), 0, 0.92);
-  const fog = [FOG[0] * (1 - dark * 0.4), FOG[1] * (1 - dark * 0.35), FOG[2] * (1 - dark * 0.25)];
-  return mixc(rgb, fog, t);
-}
-
-function drawSky(ctx, t) {
-  const dark = S.route.dark;
-  const g = ctx.createLinearGradient(0, 0, 0, VIEW.h);
-  g.addColorStop(0, mixc([24, 42, 92], [4, 8, 26], dark));
-  g.addColorStop(0.45, mixc([38, 66, 122], [10, 20, 48], dark));
-  g.addColorStop(0.72, mixc([196, 110, 78], [40, 44, 84], dark)); // dusk band
-  g.addColorStop(1, mixc([70, 60, 84], [14, 24, 52], dark));
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, VIEW.w, VIEW.h);
-
-  // Stars, pinned to the sky by azimuth so they swing as you turn.
-  ctx.save();
-  for (const st of STARS) {
-    const rel = angDiff(CAM.heading, st.az);
-    if (Math.abs(rel) > 1.15) continue;
-    const x = VIEW.w / 2 + Math.tan(rel) * VIEW.focal * 0.92;
-    const y = VIEW.h / 2 - Math.tan(st.el - CAM.pitch) * VIEW.focal * 0.92;
-    if (y < -4 || y > VIEW.h * 0.72) continue;
-    const tw = 0.55 + 0.45 * Math.sin(t * 2.2 + st.tw);
-    ctx.globalAlpha = clamp(dark + 0.25, 0, 1) * tw * clamp(1 - st.el / 1.5, 0.15, 1);
-    ctx.fillStyle = '#eaf2ff';
-    ctx.fillRect(x, y, st.size, st.size);
-  }
-  ctx.restore();
-
-  // Moon, fixed in the north-east sky, with a soft halo.
-  const moonAz = 0.72, moonEl = 0.52;
-  const rel = angDiff(CAM.heading, moonAz);
-  if (Math.abs(rel) < 1.25) {
-    const mx = VIEW.w / 2 + Math.tan(rel) * VIEW.focal * 0.92;
-    const my = VIEW.h / 2 - Math.tan(moonEl - CAM.pitch) * VIEW.focal * 0.92;
-    const halo = ctx.createRadialGradient(mx, my, 4, mx, my, 150);
-    halo.addColorStop(0, 'rgba(240,246,255,0.5)');
-    halo.addColorStop(0.25, 'rgba(190,214,255,0.16)');
-    halo.addColorStop(1, 'rgba(190,214,255,0)');
-    ctx.fillStyle = halo;
-    ctx.fillRect(mx - 160, my - 160, 320, 320);
-    ctx.beginPath(); ctx.arc(mx, my, 27, 0, TAU);
-    ctx.fillStyle = '#f4f7ff'; ctx.fill();
-    ctx.beginPath(); ctx.arc(mx - 9, my - 5, 5.5, 0, TAU);
-    ctx.arc(mx + 8, my + 9, 4, 0, TAU); ctx.arc(mx + 13, my - 11, 3.2, 0, TAU);
-    ctx.fillStyle = 'rgba(178,196,226,0.55)'; ctx.fill();
+  // World point -> screen point (or null when behind the camera).
+  projector(plane, width, height, time) {
+    const back = 46;
+    const up = 15;
+    const fx = Math.sin(this.heading);
+    const fz = Math.cos(this.heading);
+    const camX = plane.x - fx * back;
+    const camZ = plane.z - fz * back;
+    const camY = plane.y + up - Math.sin(this.pitch) * back * 0.55;
+    // Basis: forward tilts with pitch, right rolls with the bank.
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const fwd = [fx * cp, sp, fz * cp];
+    let right = [fz, 0, -fx];
+    let upv = [
+      fwd[1] * right[2] - fwd[2] * right[1],
+      fwd[2] * right[0] - fwd[0] * right[2],
+      fwd[0] * right[1] - fwd[1] * right[0],
+    ];
+    const cr = Math.cos(this.roll);
+    const sr = Math.sin(this.roll);
+    const rolledRight = right.map((v, i) => v * cr + upv[i] * sr);
+    const rolledUp = upv.map((v, i) => v * cr - right[i] * sr);
+    right = rolledRight;
+    upv = rolledUp;
+    const focal = height * 0.98;
+    const shakeX = this.shake > 0 ? (Math.random() - 0.5) * this.shake * 14 : 0;
+    const shakeY = this.shake > 0 ? (Math.random() - 0.5) * this.shake * 11 : 0;
+    void time;
+    return (x, y, z) => {
+      const dx = x - camX;
+      const dy = y - camY;
+      const dz = z - camZ;
+      const cz = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+      if (cz < 4) return null;
+      const cx = dx * right[0] + dy * right[1] + dz * right[2];
+      const cy = dx * upv[0] + dy * upv[1] + dz * upv[2];
+      return {
+        x: width / 2 + (cx / cz) * focal + shakeX,
+        y: height * 0.52 - (cy / cz) * focal + shakeY,
+        depth: cz,
+        scale: focal / cz,
+      };
+    };
   }
 }
 
-// Terrain + sea as painter-sorted quads. Step grows with altitude so the
-// frame cost stays flat whether you are on the strip or at the ceiling.
-function drawGround(ctx, t) {
-  const dark = S.route.dark;
-  const step = CAM.y > 520 ? 260 : CAM.y > 260 ? 185 : 130;
-  const range = 4600;
-  const x0 = Math.floor((CAM.x - range) / step) * step;
-  const z0 = Math.floor((CAM.z - range) / step) * step;
-  const quads = [];
-  for (let x = x0; x < CAM.x + range; x += step) {
-    for (let z = z0; z < CAM.z + range; z += step) {
-      const cx = x + step / 2, cz = z + step / 2;
-      const dCam = Math.hypot(cx - CAM.x, cz - CAM.z);
-      if (dCam > range) continue;
-      const h00 = heightAt(x, z), h10 = heightAt(x + step, z);
-      const h11 = heightAt(x + step, z + step), h01 = heightAt(x, z + step);
-      const hMid = (h00 + h10 + h11 + h01) / 4;
-      quads.push({ x, z, step, h00, h10, h11, h01, hMid, dCam });
-    }
-  }
-  quads.sort((a, b) => b.dCam - a.dCam);
-  const moonDir = { x: Math.sin(0.72), z: Math.cos(0.72) };
-  for (const q of quads) {
-    const p00 = project(q.x, Math.max(0, q.h00), q.z);
-    const p10 = project(q.x + q.step, Math.max(0, q.h10), q.z);
-    const p11 = project(q.x + q.step, Math.max(0, q.h11), q.z + q.step);
-    const p01 = project(q.x, Math.max(0, q.h01), q.z + q.step);
-    if (!p00 || !p10 || !p11 || !p01) continue;
-    if (Math.max(p00.x, p10.x, p11.x, p01.x) < -80 || Math.min(p00.x, p10.x, p11.x, p01.x) > VIEW.w + 80) continue;
-    if (Math.max(p00.y, p10.y, p11.y, p01.y) < -80 || Math.min(p00.y, p10.y, p11.y, p01.y) > VIEW.h + 80) continue;
-    // Per-quad hash so big flat areas break up into fields / wavelets
-    // instead of reading as one plastic sheet.
-    const hash = Math.abs(Math.sin(q.x * 12.9898 + q.z * 78.233) * 43758.5453) % 1;
-    let rgb;
-    if (q.hMid < 1.2) {
-      // Sea: deep blue, moon glitter where the geometry lines up, slow swell.
-      const toCamX = (CAM.x - q.x) / (q.dCam + 1), toCamZ = (CAM.z - q.z) / (q.dCam + 1);
-      const glit = Math.pow(Math.max(0, toCamX * moonDir.x + toCamZ * moonDir.z), 6);
-      const sparkle = glit * (0.5 + 0.5 * Math.sin(q.x * 0.35 + q.z * 0.41 + t * 2.6));
-      const swell = 0.5 + 0.5 * Math.sin(q.x * 0.004 + q.z * 0.006 + t * 0.5);
-      const chop = 0.82 + hash * 0.36;
-      rgb = [(14 + sparkle * 130 + swell * 7) * chop,
-             (38 + sparkle * 140 + swell * 10) * chop,
-             (78 + sparkle * 120) * chop];
-      if (dark > 0.6) rgb = [rgb[0] * 0.72, rgb[1] * 0.78, rgb[2] * 0.88];
-    } else if (q.hMid < 3.4) {
-      const v = 0.82 + hash * 0.3;
-      rgb = [132 * v, 110 * v, 78 * v];                        // wet sand
-    } else if (q.hMid < 34) {
-      const v = (0.78 + hash * 0.42) * (0.9 + 0.2 * Math.sin(q.x * 0.02 + q.z * 0.017));
-      rgb = [30 * v, 82 * v, 62 * v];                          // low scrub / fields
-    } else if (q.hMid < 78) {
-      const v = (0.78 + hash * 0.4) * (0.9 + 0.2 * Math.cos(q.x * 0.013 - q.z * 0.019));
-      rgb = [22 * v, 68 * v, 56 * v];                          // forest
-    } else {
-      const v = 0.78 + hash * 0.42;
-      rgb = [70 * v, 76 * v, 94 * v];                          // bare rock
-    }
-    // Slope shading: faces tilted toward the moon catch a little light.
-    const slope = clamp(((q.h10 - q.h00) + (q.h11 - q.h01)) / (q.step * 1.4), -0.4, 0.4);
-    rgb = rgb.map(v => clamp(v * (1 + slope * 0.55) * (1 - dark * 0.22), 0, 255));
-    ctx.beginPath();
-    ctx.moveTo(p00.x, p00.y); ctx.lineTo(p10.x, p10.y);
-    ctx.lineTo(p11.x, p11.y); ctx.lineTo(p01.x, p01.y);
-    ctx.closePath();
-    ctx.fillStyle = fogged(rgb, q.dCam, dark);
-    ctx.fill();
-    // Hairline overlap kills seams between quads.
-    ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 1; ctx.stroke();
-  }
-}
-
-function poly(ctx, pts, fill) {
+function polygon(ctx, points, fill) {
+  if (points.length < 3 || points.some((p) => !p)) return false;
   ctx.beginPath();
-  pts.forEach((p, i) => i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y));
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
   ctx.closePath();
-  ctx.fillStyle = fill; ctx.fill();
-}
-
-function drawRunway(ctx, t) {
-  const rw = WORLD.runway;
-  const corners = [
-    project(rw.x - rw.halfWid, rw.y + 0.4, rw.z - rw.halfLen),
-    project(rw.x + rw.halfWid, rw.y + 0.4, rw.z - rw.halfLen),
-    project(rw.x + rw.halfWid, rw.y + 0.4, rw.z + rw.halfLen),
-    project(rw.x - rw.halfWid, rw.y + 0.4, rw.z + rw.halfLen),
-  ];
-  if (corners.some(p => !p)) return;
-  poly(ctx, corners, '#232a38');
-  // Centreline dashes and threshold bars.
-  ctx.fillStyle = 'rgba(240,244,255,0.85)';
-  for (let z = -rw.halfLen + 26; z < rw.halfLen - 20; z += 52) {
-    const a = project(rw.x - 1.1, rw.y + 0.55, z), b = project(rw.x + 1.1, rw.y + 0.55, z);
-    const c = project(rw.x + 1.1, rw.y + 0.55, z + 26), d = project(rw.x - 1.1, rw.y + 0.55, z + 26);
-    if (a && b && c && d) poly(ctx, [a, b, c, d], 'rgba(240,244,255,0.8)');
-  }
-  for (const endZ of [-rw.halfLen + 8, rw.halfLen - 30]) {
-    for (let i = -3; i <= 3; i++) {
-      if (i === 0) continue;
-      const x = rw.x + i * 6.4;
-      const a = project(x - 1.6, rw.y + 0.55, endZ), b = project(x + 1.6, rw.y + 0.55, endZ);
-      const c = project(x + 1.6, rw.y + 0.55, endZ + 22), d = project(x - 1.6, rw.y + 0.55, endZ + 22);
-      if (a && b && c && d) poly(ctx, [a, b, c, d], 'rgba(240,244,255,0.85)');
-    }
-  }
-  // Edge lights with halos; green threshold, red far end, amber PAPI pair.
-  for (const L of RUNWAY_LIGHTS) {
-    const p = project(L.x, rw.y + 1.2, L.z);
-    if (!p) continue;
-    const r = clamp(2.6 * p.s * 0.14, 1, 5);
-    const halo = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r * 4.2);
-    halo.addColorStop(0, 'rgba(255,205,120,0.75)');
-    halo.addColorStop(1, 'rgba(255,205,120,0)');
-    ctx.fillStyle = halo;
-    ctx.fillRect(p.x - r * 4.2, p.y - r * 4.2, r * 8.4, r * 8.4);
-    ctx.beginPath(); ctx.arc(p.x, p.y, r * 0.55, 0, TAU);
-    ctx.fillStyle = '#ffe2ae'; ctx.fill();
-  }
-  const home = !currentTarget();
-  if (home) { // sequenced approach flashers when you are due home
-    for (let i = 0; i < 5; i++) {
-      const z = rw.z - rw.halfLen - 40 - i * 55;
-      const p = project(rw.x, Math.max(2, heightAt(rw.x, z)) + 2, z);
-      if (!p) continue;
-      const on = (Math.floor(t * 2.4) + i) % 5 === 0;
-      ctx.beginPath(); ctx.arc(p.x, p.y, on ? 4.5 : 1.6, 0, TAU);
-      ctx.fillStyle = on ? '#ffffff' : 'rgba(180,200,235,0.5)'; ctx.fill();
-    }
-  }
-}
-
-// One billboarded object list, painter-sorted: villages, palms, boats,
-// lighthouses, the drop ring, cargo and particles.
-function drawObjects(ctx, t) {
-  const items = [];
-  const push = (x, y, z, draw) => {
-    const d = Math.hypot(x - CAM.x, z - CAM.z);
-    if (d < 3600) items.push({ d, draw });
-  };
-  for (const hse of HOUSES) push(hse.x, hse.y, hse.z, () => drawHouse(ctx, hse, t));
-  for (const tr of TREES) push(tr.x, tr.y, tr.z, () => drawTree(ctx, tr));
-  for (const b of BOATS) push(b.x, 0, b.z, () => drawBoat(ctx, b, t));
-  for (const isl of ISLANDS) push(isl.lampX, isl.lampY, isl.lampZ, () => drawLighthouse(ctx, isl, t));
-  items.sort((a, b) => b.d - a.d);
-  for (const it of items) it.draw();
-
-  drawTarget(ctx, t);
-  for (const c of S.cargo) drawCargo(ctx, c, t);
-  drawParticles(ctx);
-  drawClouds(ctx, t);
-}
-
-function drawHouse(ctx, hse, t) {
-  const p = project(hse.x, hse.y, hse.z);
-  if (!p) return;
-  const w = hse.size * p.s * 0.17, h = w * 0.78;
-  if (w < 1.2) { // far away: just the lit window dot
-    ctx.fillStyle = `rgba(255,196,107,${0.5 * hse.lit})`;
-    ctx.fillRect(p.x - 1, p.y - 1, 2, 2);
-    return;
-  }
-  ctx.fillStyle = fogged([38, 42, 62], p.z, S.route.dark);
-  ctx.fillRect(p.x - w / 2, p.y - h, w, h);
-  ctx.beginPath(); // roof
-  ctx.moveTo(p.x - w * 0.62, p.y - h);
-  ctx.lineTo(p.x, p.y - h * 1.55);
-  ctx.lineTo(p.x + w * 0.62, p.y - h);
-  ctx.closePath();
-  ctx.fillStyle = fogged([84, 48, 52], p.z, S.route.dark);
+  ctx.fillStyle = fill;
   ctx.fill();
-  // Lit windows, a couple flickering like someone is still awake.
-  const flick = 0.85 + 0.15 * Math.sin(t * 7 + hse.x);
-  ctx.fillStyle = `rgba(255,205,120,${hse.lit * flick})`;
-  const ww = Math.max(1.4, w * 0.16), wh = Math.max(1.6, h * 0.24);
-  ctx.fillRect(p.x - w * 0.32, p.y - h * 0.66, ww, wh);
-  ctx.fillRect(p.x + w * 0.14, p.y - h * 0.66, ww, wh);
-  if (hse.lit > 0.75) ctx.fillRect(p.x - w * 0.08, p.y - h * 0.34, ww, wh);
+  return true;
 }
 
-function drawTree(ctx, tr) {
-  const p = project(tr.x, tr.y, tr.z);
-  if (!p) return;
-  const h = tr.size * p.s * 0.16;
-  if (h < 1.5) return;
-  const w = h * 0.42;
-  ctx.fillStyle = fogged([16, 52, 44], p.z, S.route.dark);
+function glowDot(ctx, x, y, radius, colour, alpha = 1) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, radius);
+  g.addColorStop(0, colour);
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = g;
   ctx.beginPath();
-  ctx.moveTo(p.x - w, p.y); ctx.lineTo(p.x, p.y - h); ctx.lineTo(p.x + w, p.y);
-  ctx.closePath(); ctx.fill();
-  ctx.fillStyle = fogged([24, 70, 54], p.z, S.route.dark);
-  ctx.beginPath();
-  ctx.moveTo(p.x - w * 0.7, p.y - h * 0.42); ctx.lineTo(p.x, p.y - h * 1.18); ctx.lineTo(p.x + w * 0.7, p.y - h * 0.42);
-  ctx.closePath(); ctx.fill();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 }
 
-function drawBoat(ctx, b, t) {
-  const bob = Math.sin(t * 0.9 + b.phase) * 0.7;
-  const p = project(b.x, bob, b.z);
-  if (!p) return;
-  const w = 26 * p.s * 0.11;
-  if (w < 2) return;
-  ctx.fillStyle = fogged([30, 36, 54], p.z, S.route.dark);
-  ctx.beginPath();
-  ctx.moveTo(p.x - w, p.y); ctx.lineTo(p.x + w, p.y);
-  ctx.lineTo(p.x + w * 0.62, p.y + w * 0.22); ctx.lineTo(p.x - w * 0.62, p.y + w * 0.22);
-  ctx.closePath(); ctx.fill();
-  ctx.strokeStyle = 'rgba(200,216,245,0.6)'; ctx.lineWidth = Math.max(1, w * 0.05);
-  ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x, p.y - w * 0.95); ctx.stroke();
-  // Anchor light, doubled in the water.
-  ctx.beginPath(); ctx.arc(p.x, p.y - w * 0.95, Math.max(1.2, w * 0.07), 0, TAU);
-  ctx.fillStyle = '#ffe2ae'; ctx.fill();
-  ctx.globalAlpha = 0.35;
-  ctx.beginPath(); ctx.ellipse(p.x, p.y + w * 0.42, w * 0.3, w * 0.08, 0, 0, TAU);
-  ctx.fillStyle = '#ffc46b'; ctx.fill();
-  ctx.globalAlpha = 1;
-}
+// Sky gradient, stars, moon with halo, and the first blush of dawn low in
+// the east — the route is flown against the coming morning.
+export function drawSky(ctx, width, height, camera, time) {
+  const grad = ctx.createLinearGradient(0, 0, 0, height);
+  grad.addColorStop(0, '#050d24');
+  grad.addColorStop(0.42, '#0b1e42');
+  grad.addColorStop(0.68, '#17315e');
+  grad.addColorStop(0.82, '#274a72');
+  grad.addColorStop(1, '#0a1c33');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
 
-function drawLighthouse(ctx, isl, t) {
-  const p = project(isl.lampX, isl.lampY, isl.lampZ);
-  if (!p) return;
-  const h = 64 * p.s * 0.11, w = Math.max(2, 11 * p.s * 0.11);
-  if (h < 3) { // distant lamp: a coloured spark on the dark
-    ctx.beginPath(); ctx.arc(p.x, p.y - 4, 2.4, 0, TAU);
-    ctx.fillStyle = isl.lamp; ctx.fill();
-    return;
+  const horizonY = height * 0.52 + Math.sin(camera.pitch) * height * 0.75;
+  // Dawn glow in the east (azimuth PI/2).
+  let dawnDelta = Math.PI / 2 - camera.heading;
+  while (dawnDelta > Math.PI) dawnDelta -= Math.PI * 2;
+  while (dawnDelta < -Math.PI) dawnDelta += Math.PI * 2;
+  if (Math.abs(dawnDelta) < 1.5) {
+    const dx = width / 2 + Math.tan(dawnDelta) * height * 0.98;
+    glowDot(ctx, dx, horizonY, width * 0.55, 'rgba(255,140,70,0.34)');
+    glowDot(ctx, dx, horizonY, width * 0.26, 'rgba(255,190,110,0.30)');
   }
-  // Rotating beam first, so the tower draws over its root.
-  const beamA = t * 0.55 + isl.x * 0.001;
-  const lampY = p.y - h;
-  for (const dir of [0, Math.PI]) {
-    const a = beamA + dir;
-    const rel = Math.cos(a - CAM.heading);
-    if (rel < -0.25) continue;
-    const len = h * 7.5;
-    const ex = p.x + Math.sin(a - CAM.heading) * len;
-    const ey = lampY + len * 0.055;
-    const grad = ctx.createLinearGradient(p.x, lampY, ex, ey);
-    grad.addColorStop(0, 'rgba(255,240,200,0.34)');
-    grad.addColorStop(1, 'rgba(255,240,200,0)');
+
+  for (const star of STARS) {
+    let dAz = star.azimuth - camera.heading;
+    while (dAz > Math.PI) dAz -= Math.PI * 2;
+    while (dAz < -Math.PI) dAz += Math.PI * 2;
+    if (Math.abs(dAz) > 1.25) continue;
+    const sx = width / 2 + Math.tan(dAz) * height * 0.98 - Math.sin(camera.roll) * 40;
+    const sy = horizonY - Math.tan(star.elevation - camera.pitch * 0.72) * height * 0.98;
+    if (sy < -4 || sy > height) continue;
+    const tw = 0.55 + 0.45 * Math.sin(time * 2.2 + star.twinkle);
+    ctx.globalAlpha = tw * clamp(1 - star.elevation * 0.25, 0.35, 1);
+    ctx.fillStyle = star.warm ? '#ffd9a0' : '#dfe9ff';
     ctx.beginPath();
-    ctx.moveTo(p.x, lampY);
-    ctx.lineTo(ex, ey - len * 0.075);
-    ctx.lineTo(ex, ey + len * 0.075);
-    ctx.closePath();
-    ctx.fillStyle = grad; ctx.fill();
-  }
-  // Striped tower.
-  for (let i = 0; i < 4; i++) {
-    const y0 = p.y - (h * i) / 4, y1 = p.y - (h * (i + 1)) / 4;
-    const w0 = w * (1 - i * 0.11), w1 = w * (1 - (i + 1) * 0.11);
-    ctx.beginPath();
-    ctx.moveTo(p.x - w0 / 2, y0); ctx.lineTo(p.x + w0 / 2, y0);
-    ctx.lineTo(p.x + w1 / 2, y1); ctx.lineTo(p.x - w1 / 2, y1);
-    ctx.closePath();
-    ctx.fillStyle = i % 2 ? fogged([196, 84, 72], p.z, S.route.dark)
-                          : fogged([232, 230, 222], p.z, S.route.dark);
+    ctx.arc(sx, sy, star.size, 0, Math.PI * 2);
     ctx.fill();
   }
-  // Lamp room and glow.
-  const halo = ctx.createRadialGradient(p.x, lampY, 0, p.x, lampY, h * 0.85);
-  halo.addColorStop(0, 'rgba(255,238,190,0.85)');
-  halo.addColorStop(0.3, 'rgba(255,214,140,0.28)');
-  halo.addColorStop(1, 'rgba(255,214,140,0)');
-  ctx.fillStyle = halo;
-  ctx.fillRect(p.x - h * 0.85, lampY - h * 0.85, h * 1.7, h * 1.7);
-  ctx.fillStyle = '#2a3049';
-  ctx.fillRect(p.x - w * 0.34, lampY - h * 0.09, w * 0.68, h * 0.09);
-  ctx.beginPath(); ctx.arc(p.x, lampY - h * 0.02, Math.max(2, w * 0.24), 0, TAU);
-  ctx.fillStyle = isl.lamp; ctx.fill();
-}
-
-function drawTarget(ctx, t) {
-  const target = currentTarget();
-  if (!target) return;
-  const pulse = 0.5 + 0.5 * Math.sin(t * 3.2);
-  // Ground ring, drawn as a projected ellipse of segments.
-  for (const [radius, alpha, width] of [[95, 0.85, 3], [48, 0.95, 3.5]]) {
-    ctx.beginPath();
-    let started = false;
-    for (let i = 0; i <= 40; i++) {
-      const a = (i / 40) * TAU;
-      const p = project(target.dropX + Math.cos(a) * radius,
-                        target.dropY + 1.2,
-                        target.dropZ + Math.sin(a) * radius);
-      if (!p) { started = false; continue; }
-      if (!started) { ctx.moveTo(p.x, p.y); started = true; }
-      else ctx.lineTo(p.x, p.y);
-    }
-    ctx.strokeStyle = `rgba(255,214,140,${alpha * (0.65 + pulse * 0.35)})`;
-    ctx.lineWidth = width; ctx.stroke();
-  }
-  // Light pillar so the drop zone reads from miles out.
-  const base = project(target.dropX, target.dropY, target.dropZ);
-  const top = project(target.dropX, target.dropY + 210, target.dropZ);
-  if (base && top) {
-    const grad = ctx.createLinearGradient(base.x, base.y, top.x, top.y);
-    grad.addColorStop(0, `rgba(255,214,140,${0.34 + pulse * 0.14})`);
-    grad.addColorStop(1, 'rgba(255,214,140,0)');
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = clamp(900 / base.z, 2, 26);
-    ctx.beginPath(); ctx.moveTo(base.x, base.y); ctx.lineTo(top.x, top.y); ctx.stroke();
-    // Floating diamond marker.
-    const bobY = top.y + Math.sin(t * 2.4) * 5;
-    ctx.beginPath();
-    ctx.moveTo(top.x, bobY - 11); ctx.lineTo(top.x + 8, bobY);
-    ctx.lineTo(top.x, bobY + 11); ctx.lineTo(top.x - 8, bobY);
-    ctx.closePath();
-    ctx.fillStyle = '#ffd98a'; ctx.fill();
-    ctx.strokeStyle = 'rgba(60,36,8,0.8)'; ctx.lineWidth = 1.4; ctx.stroke();
-  }
-  // Predicted satchel landing cross: green inside the ring, amber outside.
-  const pred = predictedDropPoint();
-  if (pred) {
-    const pp = project(pred.x, pred.y + 1.5, pred.z);
-    if (pp) {
-      const err = Math.hypot(pred.x - target.dropX, pred.z - target.dropZ);
-      const col = err <= 95 ? '#9fe8b0' : err <= 270 ? '#ffd98a' : 'rgba(234,242,255,0.75)';
-      const r = clamp(160 / pp.z, 5, 15);
-      ctx.strokeStyle = col; ctx.lineWidth = 2.2; ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(pp.x - r, pp.y); ctx.lineTo(pp.x + r, pp.y);
-      ctx.moveTo(pp.x, pp.y - r * 0.55); ctx.lineTo(pp.x, pp.y + r * 0.55);
-      ctx.stroke();
-      ctx.beginPath(); ctx.arc(pp.x, pp.y, r * 0.62, 0, TAU);
-      ctx.strokeStyle = col; ctx.lineWidth = 1.3; ctx.stroke();
-    }
-  }
-}
-
-function drawCargo(ctx, c, t) {
-  const p = project(c.x, c.y, c.z);
-  if (!p) return;
-  const s = clamp(p.s * 0.11, 0.35, 2.4);
-  if (c.chute > 0.05 && !c.landed) {
-    // Canopy: a striped dome that breathes as it falls.
-    const w = 30 * s * c.chute, h = 13 * s * c.chute;
-    const sway = Math.sin(t * 2.1 + c.x * 0.01) * 3 * s;
-    ctx.beginPath();
-    ctx.ellipse(p.x + sway, p.y - 20 * s, w, h, 0, Math.PI, 0);
-    ctx.closePath();
-    ctx.fillStyle = '#e8e2d2'; ctx.fill();
-    ctx.save(); ctx.clip();
-    ctx.fillStyle = '#c8543f';
-    for (let i = -2; i <= 2; i += 2) ctx.fillRect(p.x + sway + i * w * 0.34 - w * 0.17, p.y - 20 * s - h, w * 0.34, h);
-    ctx.restore();
-    ctx.strokeStyle = 'rgba(235,240,255,0.75)'; ctx.lineWidth = 1;
-    for (const fx of [-0.92, -0.4, 0.4, 0.92]) {
-      ctx.beginPath();
-      ctx.moveTo(p.x + sway + fx * w, p.y - 20 * s);
-      ctx.lineTo(p.x, p.y - 4 * s);
-      ctx.stroke();
-    }
-  }
-  // The satchel itself: canvas bag, leather flap, red mail stripe.
-  const w = 11 * s, h = 9 * s;
-  ctx.fillStyle = '#8a6b45';
-  ctx.fillRect(p.x - w / 2, p.y - h, w, h);
-  ctx.fillStyle = '#6d5233';
-  ctx.fillRect(p.x - w / 2, p.y - h, w, h * 0.38);
-  ctx.fillStyle = '#c8543f';
-  ctx.fillRect(p.x - w / 2, p.y - h * 0.52, w, h * 0.16);
-  if (c.landed && c.scored && c.distance !== undefined && c.distance <= 270) {
-    ctx.beginPath(); ctx.arc(p.x, p.y - h - 7 * s, 2.6 * s, 0, TAU);
-    ctx.fillStyle = '#ffd98a'; ctx.fill();
-  }
-}
-
-function drawParticles(ctx) {
-  for (const p of S.particles) {
-    const pr = project(p.x, p.y, p.z);
-    if (!pr) continue;
-    const a = clamp(p.life / p.maxLife, 0, 1);
-    ctx.globalAlpha = a * 0.9;
-    ctx.fillStyle = p.color;
-    const r = clamp(p.size * pr.s * 0.09, 0.7, 7);
-    ctx.beginPath(); ctx.arc(pr.x, pr.y, r, 0, TAU); ctx.fill();
-  }
   ctx.globalAlpha = 1;
-}
 
-function drawClouds(ctx, t) {
-  const dark = S.route.dark;
-  const sorted = CLOUDS
-    .map(c => ({ c, d: Math.hypot(c.x - CAM.x, c.z - CAM.z) }))
-    .filter(o => o.d < 5200)
-    .sort((a, b) => b.d - a.d);
-  for (const { c } of sorted) {
-    const drift = (t * (2 + S.route.wind.x * 0.4)) % 9400;
-    const p = project(c.x + drift * 0.12, c.y, c.z);
-    if (!p) continue;
-    const w = c.size * p.s * 0.11;
-    if (w < 8) continue;
-    const base = mixc([120, 138, 178], [38, 48, 82], dark * 0.8 + c.shade * 0.2);
-    ctx.globalAlpha = 0.34;
-    ctx.fillStyle = base;
-    for (const [ox, oy, s] of [[0, 0, 1], [-0.45, 0.08, 0.7], [0.48, 0.06, 0.76], [0.1, -0.16, 0.62]]) {
+  // Moon: disc, halo, a few maria, and a thin cloud veil.
+  let mAz = MOON.azimuth - camera.heading;
+  while (mAz > Math.PI) mAz -= Math.PI * 2;
+  while (mAz < -Math.PI) mAz += Math.PI * 2;
+  if (Math.abs(mAz) < 1.3) {
+    const mx = width / 2 + Math.tan(mAz) * height * 0.98;
+    const my = horizonY - Math.tan(MOON.elevation - camera.pitch * 0.72) * height * 0.98;
+    const mr = height * MOON.radius;
+    glowDot(ctx, mx, my, mr * 5.2, 'rgba(210,225,255,0.30)');
+    const moonGrad = ctx.createRadialGradient(mx - mr * 0.35, my - mr * 0.35, mr * 0.2, mx, my, mr);
+    moonGrad.addColorStop(0, '#fdf6df');
+    moonGrad.addColorStop(0.8, '#e8ddba');
+    moonGrad.addColorStop(1, '#cbbd94');
+    ctx.fillStyle = moonGrad;
+    ctx.beginPath();
+    ctx.arc(mx, my, mr, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(160,148,112,0.35)';
+    for (const [ox, oy, r] of [[-0.3, 0.1, 0.22], [0.25, -0.28, 0.16], [0.1, 0.38, 0.13]]) {
       ctx.beginPath();
-      ctx.ellipse(p.x + ox * w, p.y + oy * w * 0.32, w * 0.52 * s, w * 0.17 * s, 0, 0, TAU);
+      ctx.arc(mx + ox * mr, my + oy * mr, r * mr, 0, Math.PI * 2);
       ctx.fill();
     }
-    // Moonlit top edge.
-    ctx.globalAlpha = 0.20;
-    ctx.fillStyle = '#dfeaff';
-    ctx.beginPath();
-    ctx.ellipse(p.x + w * 0.08, p.y - w * 0.13, w * 0.42, w * 0.075, 0, 0, TAU);
-    ctx.fill();
-    ctx.globalAlpha = 1;
   }
+  return horizonY;
 }
 
-// Rain streaks on the storm route, angled by the wind.
-function drawRain(ctx, t) {
-  if (S.route.id !== 3 || S.mode !== 'fly') return;
-  const wind = windAt(t);
-  ctx.strokeStyle = 'rgba(190,216,255,0.4)';
-  ctx.lineWidth = 1.1;
-  ctx.beginPath();
-  for (let i = 0; i < 130; i++) {
-    const seed = i * 137.5;
-    const x = ((seed * 7.3 + t * (wind.x * 26 - 60)) % (VIEW.w + 80) + VIEW.w + 80) % (VIEW.w + 80) - 40;
-    const y = ((seed * 3.1 + t * 640) % (VIEW.h + 60)) - 30;
-    ctx.moveTo(x, y);
-    ctx.lineTo(x - wind.x * 0.9, y + 15);
-  }
-  ctx.stroke();
-}
+// The sea: a deep gradient below the horizon, moon-glitter, and faint
+// latitude/longitude swell lines that give speed and height cues.
+export function drawSea(ctx, width, height, project, plane, time) {
+  const grad = ctx.createLinearGradient(0, height * 0.4, 0, height);
+  grad.addColorStop(0, '#123258');
+  grad.addColorStop(0.35, '#0b2447');
+  grad.addColorStop(1, '#051426');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, height * 0.4, width, height * 0.6);
 
-// The mail plane, drawn from behind for chase/orbit: high wing, striped
-// fuselage, spinning prop disc, blinking nav lights, satchel in the rack.
-function drawPlane(ctx, t) {
-  if (CAM.mode === 1 || CAM.mode === 2) return;
-  const p = project(S.x, S.y, S.z);
-  if (!p) return;
-  const s = clamp(p.s * 0.115, 0.5, 3.2);
-  ctx.save();
-  ctx.translate(p.x, p.y);
-  ctx.rotate(-S.roll * 0.82);
-  const W = 118 * s; // wingspan on screen
-  // Tailplane and fin.
-  ctx.fillStyle = '#31456e';
-  ctx.beginPath();
-  ctx.moveTo(-W * 0.21, 16 * s); ctx.lineTo(W * 0.21, 16 * s);
-  ctx.lineTo(W * 0.15, 25 * s); ctx.lineTo(-W * 0.15, 25 * s);
-  ctx.closePath(); ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(-3.4 * s, 22 * s); ctx.lineTo(0, -13 * s); ctx.lineTo(3.4 * s, 22 * s);
-  ctx.closePath();
-  ctx.fillStyle = '#c8543f'; ctx.fill();
-  ctx.fillStyle = '#ffd98a';
-  ctx.beginPath(); ctx.arc(0, -6 * s, 2.6 * s, 0, TAU); ctx.fill();
-  // Main wing with slight dihedral and amber tips.
-  ctx.beginPath();
-  ctx.moveTo(-W / 2, -4 * s); ctx.lineTo(-W * 0.10, -11 * s);
-  ctx.lineTo(W * 0.10, -11 * s); ctx.lineTo(W / 2, -4 * s);
-  ctx.lineTo(W / 2, 1.5 * s); ctx.lineTo(W * 0.10, -4 * s);
-  ctx.lineTo(-W * 0.10, -4 * s); ctx.lineTo(-W / 2, 1.5 * s);
-  ctx.closePath();
-  const wingGrad = ctx.createLinearGradient(0, -12 * s, 0, 3 * s);
-  wingGrad.addColorStop(0, '#7e97c4'); wingGrad.addColorStop(1, '#3c5484');
-  ctx.fillStyle = wingGrad; ctx.fill();
-  ctx.fillStyle = '#ffc46b';
-  ctx.fillRect(-W / 2, -4.6 * s, W * 0.07, 6.4 * s);
-  ctx.fillRect(W / 2 - W * 0.07, -4.6 * s, W * 0.07, 6.4 * s);
-  // Wing struts.
-  ctx.strokeStyle = 'rgba(24,34,58,0.85)'; ctx.lineWidth = 1.8 * s;
-  for (const side of [-1, 1]) {
+  ctx.lineWidth = 1;
+  const step = 420;
+  const baseX = Math.round(plane.x / step) * step;
+  const baseZ = Math.round(plane.z / step) * step;
+  ctx.strokeStyle = 'rgba(120,175,235,0.13)';
+  for (let i = -7; i <= 7; i++) {
+    for (const vertical of [true, false]) {
+      ctx.beginPath();
+      let pen = false;
+      for (let j = -7; j <= 7; j++) {
+        const wx = vertical ? baseX + i * step : baseX + j * step;
+        const wz = vertical ? baseZ + j * step : baseZ + i * step;
+        const p = project(wx, 0, wz);
+        if (!p || p.depth > 5200) { pen = false; continue; }
+        if (!pen) { ctx.moveTo(p.x, p.y); pen = true; } else ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+    }
+  }
+  for (const glint of GLINTS) {
+    const d = Math.hypot(glint.x - plane.x, glint.z - plane.z);
+    if (d > 3400) continue;
+    const p = project(glint.x, 0.4, glint.z);
+    if (!p) continue;
+    const shimmer = 0.25 + 0.75 * Math.max(0, Math.sin(time * 1.7 + glint.phase));
+    const len = clamp(glint.len * p.scale * 0.12, 1, 26);
+    ctx.strokeStyle = `rgba(190,215,255,${0.34 * shimmer * clamp(1 - d / 3400, 0, 1)})`;
     ctx.beginPath();
-    ctx.moveTo(side * 6 * s, 9 * s); ctx.lineTo(side * W * 0.30, -3 * s);
+    ctx.moveTo(p.x - len / 2, p.y);
+    ctx.lineTo(p.x + len / 2, p.y);
     ctx.stroke();
   }
-  // Fuselage.
-  const body = ctx.createLinearGradient(-9 * s, 0, 9 * s, 0);
-  body.addColorStop(0, '#42598a'); body.addColorStop(0.5, '#93a9d2'); body.addColorStop(1, '#42598a');
+}
+
+// One island: dark volcanic cone in three shaded bands, a pale beach rim,
+// village lights, tree silhouettes, and its lamp-edged runway.
+export function drawIsland(ctx, project, island, plane, time, isTarget) {
+  const distance = Math.hypot(island.x - plane.x, island.z - plane.z);
+  if (distance > 6400) return;
+  const segments = 40;
+  const ringPoints = (fraction, lift) => {
+    const pts = [];
+    for (let i = 0; i <= segments; i++) {
+      const a = (i / segments) * Math.PI * 2;
+      const r = coastRadius(island, a) * fraction;
+      const x = island.x + Math.sin(a) * r;
+      const z = island.z + Math.cos(a) * r;
+      const y = fraction >= 1 ? -2 : terrainHeight(x, z) + lift;
+      pts.push(project(x, y, z));
+    }
+    return pts;
+  };
+  // Beach rim, lower slopes, upper slopes, summit cap.
+  polygon(ctx, ringPoints(1.04, 0), '#8a7a55');
+  polygon(ctx, ringPoints(1.0, 0), '#1d3a2e');
+  polygon(ctx, ringPoints(0.72, 0), '#26503a');
+  polygon(ctx, ringPoints(0.45, 0), '#2f6247');
+  polygon(ctx, ringPoints(0.2, 0), '#3a7350');
+  const summit = project(island.x, island.peak + 4, island.z);
+  if (summit && distance < 3800) {
+    // The island's signal lantern on the summit, blinking its own rhythm.
+    const blink = 0.45 + 0.55 * Math.max(0, Math.sin(time * 1.4 + island.index * 1.7));
+    glowDot(ctx, summit.x, summit.y, clamp(46 * summit.scale * 0.14, 6, 60), 'rgba(255,180,80,0.8)', blink);
+    ctx.fillStyle = '#ffe2a8';
+    ctx.beginPath();
+    ctx.arc(summit.x, summit.y, clamp(2.6 * summit.scale * 0.14, 1.4, 4.5), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  if (distance > 4200) return;
+  // Trees as dark cones on the slopes.
+  ctx.fillStyle = 'rgba(10,34,24,0.9)';
+  for (const tree of island.trees) {
+    const baseY = terrainHeight(tree.x, tree.z);
+    const base = project(tree.x, baseY, tree.z);
+    const top = project(tree.x + tree.lean * tree.h, baseY + tree.h, tree.z);
+    if (!base || !top || base.depth > 3000) continue;
+    const w = clamp(7 * base.scale * 0.12, 0.7, 9);
+    ctx.beginPath();
+    ctx.moveTo(base.x - w, base.y);
+    ctx.lineTo(top.x, top.y);
+    ctx.lineTo(base.x + w, base.y);
+    ctx.closePath();
+    ctx.fill();
+  }
+  drawRunway(ctx, project, island, time, isTarget);
+  // Village: warm windows with halo, brighter when this is the delivery.
+  for (const house of island.houses) {
+    const y = terrainHeight(house.x, house.z) + 3;
+    const p = project(house.x, y, house.z);
+    if (!p || p.depth > 3600) continue;
+    const flicker = 0.8 + 0.2 * Math.sin(time * 3 + house.flicker);
+    const r = clamp(house.size * p.scale * 0.11, 1, 7);
+    glowDot(ctx, p.x, p.y, r * 3.4, 'rgba(255,170,70,0.55)', house.warm * flicker * (isTarget ? 1 : 0.75));
+    ctx.fillStyle = '#ffd98a';
+    ctx.fillRect(p.x - r * 0.32, p.y - r * 0.32, r * 0.64, r * 0.64);
+  }
+}
+
+export function drawRunway(ctx, project, island, time, highlight) {
+  const { runway } = island;
+  const dirX = Math.sin(runway.heading);
+  const dirZ = Math.cos(runway.heading);
+  const sideX = Math.cos(runway.heading);
+  const sideZ = -Math.sin(runway.heading);
+  const half = runway.length / 2;
+  const halfW = runway.width / 2;
+  const corner = (along, across) => project(
+    runway.x + dirX * along + sideX * across,
+    14.6,
+    runway.z + dirZ * along + sideZ * across,
+  );
+  polygon(ctx, [corner(-half, -halfW), corner(half, -halfW), corner(half, halfW), corner(-half, halfW)], '#2c3444');
+  polygon(ctx, [corner(-half, -halfW * 0.82), corner(half, -halfW * 0.82), corner(half, halfW * 0.82), corner(-half, halfW * 0.82)], '#39435a');
+  // Threshold piano keys and centreline dashes.
+  ctx.fillStyle = 'rgba(240,238,225,0.85)';
+  for (let i = -2; i <= 2; i++) {
+    polygon(ctx, [
+      corner(-half + 8, i * 6 - 1.8), corner(-half + 42, i * 6 - 1.8),
+      corner(-half + 42, i * 6 + 1.8), corner(-half + 8, i * 6 + 1.8),
+    ], 'rgba(240,238,225,0.8)');
+  }
+  for (let along = -half + 80; along < half - 40; along += 72) {
+    polygon(ctx, [
+      corner(along, -1.1), corner(along + 34, -1.1), corner(along + 34, 1.1), corner(along, 1.1),
+    ], 'rgba(255,240,200,0.75)');
+  }
+  // Edge lamps, chasing toward the far end on the target island.
+  for (let along = -half; along <= half; along += 56) {
+    for (const side of [-1, 1]) {
+      const p = corner(along, side * (halfW + 4));
+      if (!p) continue;
+      const chase = highlight ? 0.55 + 0.45 * Math.sin(time * 6 - along * 0.045) : 0.8;
+      glowDot(ctx, p.x, p.y, clamp(15 * p.scale * 0.13, 3, 20), 'rgba(255,190,90,0.85)', chase);
+      ctx.fillStyle = '#ffe9bb';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, clamp(1.9 * p.scale * 0.13, 1, 3.2), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  // PAPI-style glide lights beside the threshold: two red, two white.
+  for (let i = 0; i < 4; i++) {
+    const p = corner(-half + 60, -halfW - 14 - i * 7);
+    if (!p) continue;
+    glowDot(ctx, p.x, p.y, clamp(11 * p.scale * 0.13, 2.5, 14), i < 2 ? 'rgba(255,80,60,0.9)' : 'rgba(255,255,240,0.9)', 0.95);
+  }
+}
+
+// The glowing approach ring ahead, with a light pillar down to the sea and
+// a pulsing halo; turns green once threaded.
+export function drawApproachRing(ctx, project, island, threaded, time) {
+  const { ring } = island;
+  const centre = project(ring.x, ring.y, ring.z);
+  if (!centre) return;
+  const sideX = Math.cos(ring.heading);
+  const sideZ = -Math.sin(ring.heading);
+  const pulse = 1 + Math.sin(time * 3.2) * 0.035;
+  const points = [];
+  for (let i = 0; i <= 44; i++) {
+    const a = (i / 44) * Math.PI * 2;
+    const x = ring.x + sideX * Math.cos(a) * ring.radius * pulse;
+    const z = ring.z + sideZ * Math.cos(a) * ring.radius * pulse;
+    const y = ring.y + Math.sin(a) * ring.radius * pulse;
+    points.push(project(x, y, z));
+  }
+  if (points.some((p) => !p)) return;
+  const colour = threaded ? '120,255,170' : '255,184,77';
+  for (const [widthScale, alpha] of [[7, 0.16], [3.4, 0.4], [1.6, 0.95]]) {
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.strokeStyle = `rgba(${colour},${alpha})`;
+    ctx.lineWidth = clamp(widthScale * centre.scale * 0.16, 1, 13);
+    ctx.stroke();
+  }
+  // Lanterns strung around the ring.
+  for (let i = 0; i < 12; i++) {
+    const p = points[Math.floor(i * points.length / 12)];
+    glowDot(ctx, p.x, p.y, clamp(17 * centre.scale * 0.15, 3, 22), `rgba(${colour},0.8)`, 0.85);
+  }
+  const foot = project(ring.x, 0, ring.z);
+  if (foot) {
+    const grad = ctx.createLinearGradient(centre.x, centre.y, foot.x, foot.y);
+    grad.addColorStop(0, `rgba(${colour},0.34)`);
+    grad.addColorStop(1, `rgba(${colour},0)`);
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = clamp(9 * centre.scale * 0.15, 1, 16);
+    ctx.beginPath();
+    ctx.moveTo(centre.x, centre.y + ring.radius * centre.scale * 0.14);
+    ctx.lineTo(foot.x, foot.y);
+    ctx.stroke();
+  }
+}
+
+// The village drop circle on the ground, with a beacon so it reads from
+// altitude, and the predicted landing reticle when a parcel is ready.
+export function drawDropZone(ctx, project, island, time, predicted) {
+  const { drop } = island;
+  const groundY = Math.max(terrainHeight(drop.x, drop.z), 0);
+  const points = [];
+  for (let i = 0; i <= 40; i++) {
+    const a = (i / 40) * Math.PI * 2;
+    const x = drop.x + Math.sin(a) * drop.radius;
+    const z = drop.z + Math.cos(a) * drop.radius;
+    points.push(project(x, Math.max(terrainHeight(x, z), 0) + 2.5, z));
+  }
+  if (!points.some((p) => !p)) {
+    ctx.beginPath();
+    points.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(255,184,77,0.14)';
+    ctx.fill();
+    ctx.strokeStyle = `rgba(255,205,110,${0.65 + 0.3 * Math.sin(time * 4)})`;
+    ctx.lineWidth = 2.4;
+    ctx.setLineDash([10, 7]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  const centre = project(drop.x, groundY + 3, drop.z);
+  const top = project(drop.x, groundY + 190, drop.z);
+  if (centre && top) {
+    const grad = ctx.createLinearGradient(centre.x, centre.y, top.x, top.y);
+    grad.addColorStop(0, 'rgba(255,190,90,0.5)');
+    grad.addColorStop(1, 'rgba(255,190,90,0)');
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = clamp(7 * centre.scale * 0.14, 1, 12);
+    ctx.beginPath();
+    ctx.moveTo(centre.x, centre.y);
+    ctx.lineTo(top.x, top.y);
+    ctx.stroke();
+    glowDot(ctx, centre.x, centre.y, clamp(34 * centre.scale * 0.14, 5, 44), 'rgba(255,190,90,0.75)', 0.9);
+  }
+  if (predicted && !predicted.landed) {
+    const inside = Math.hypot(predicted.x - drop.x, predicted.z - drop.z) <= drop.radius;
+    const p = project(predicted.x, predicted.y + 2, predicted.z);
+    if (p) {
+      const r = clamp(20 * p.scale * 0.15, 6, 30);
+      ctx.strokeStyle = inside ? 'rgba(130,255,175,0.95)' : 'rgba(255,120,100,0.9)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(p.x - r * 1.5, p.y); ctx.lineTo(p.x - r * 0.4, p.y);
+      ctx.moveTo(p.x + r * 0.4, p.y); ctx.lineTo(p.x + r * 1.5, p.y);
+      ctx.moveTo(p.x, p.y - r * 1.5); ctx.lineTo(p.x, p.y - r * 0.4);
+      ctx.moveTo(p.x, p.y + r * 0.4); ctx.lineTo(p.x, p.y + r * 1.5);
+      ctx.stroke();
+    }
+  }
+}
+
+export function drawClouds(ctx, project, plane, time) {
+  const sorted = CLOUDS
+    .map((cloud) => ({ cloud, d: Math.hypot(cloud.x - plane.x, cloud.z - plane.z) }))
+    .filter((entry) => entry.d < 4200)
+    .sort((a, b) => b.d - a.d);
+  for (const { cloud, d } of sorted) {
+    const driftX = ((time * cloud.drift) % 9000) - 4500;
+    const p = project(cloud.x + driftX * 0.12, cloud.y, cloud.z);
+    if (!p) continue;
+    const r = clamp(cloud.puff * p.scale * 0.16, 6, 260);
+    const alpha = clamp(0.34 * (1 - d / 4200), 0.03, 0.34);
+    for (let i = 0; i < 5; i++) {
+      const ox = Math.sin(cloud.seed + i * 2.1) * r * 0.55;
+      const oy = Math.cos(cloud.seed * 1.7 + i * 1.3) * r * 0.16;
+      glowDot(ctx, p.x + ox, p.y + oy, r * (0.55 + 0.12 * i), 'rgba(168,190,230,0.55)', alpha);
+    }
+  }
+}
+
+export function drawParcels(ctx, project, parcels, time) {
+  for (const parcel of parcels) {
+    const p = project(parcel.x, parcel.y, parcel.z);
+    if (!p) continue;
+    const s = clamp(9 * p.scale * 0.16, 2.5, 20);
+    if (!parcel.landed && parcel.age > 0.9) {
+      // Paper parachute canopy.
+      ctx.fillStyle = 'rgba(245,230,200,0.92)';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y - s * 1.7, s * 1.25, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(230,215,185,0.8)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(p.x - s * 1.25, p.y - s * 1.7); ctx.lineTo(p.x, p.y);
+      ctx.moveTo(p.x + s * 1.25, p.y - s * 1.7); ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    }
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(parcel.landed ? 0.2 : Math.sin(parcel.spin) * 0.35);
+    ctx.fillStyle = '#b9854d';
+    ctx.fillRect(-s * 0.55, -s * 0.42, s * 1.1, s * 0.84);
+    ctx.fillStyle = '#8a5a2e';
+    ctx.fillRect(-s * 0.55, -s * 0.09, s * 1.1, s * 0.18);
+    ctx.fillRect(-s * 0.09, -s * 0.42, s * 0.18, s * 0.84);
+    ctx.fillStyle = '#f6ecd4';
+    ctx.fillRect(s * 0.14, -s * 0.3, s * 0.3, s * 0.24);
+    ctx.restore();
+    glowDot(ctx, p.x, p.y, s * 2.6, 'rgba(255,190,90,0.5)', parcel.landed ? 0.35 + 0.2 * Math.sin(time * 4) : 0.8);
+  }
+}
+
+// Si Kunang herself, drawn big in the lower centre: cream fuselage, teal
+// wings with lamp tips, red tail, blurred propeller disc, strut lanterns,
+// parcel bay, and gear/flap states that read at a glance. Bank and pitch
+// come straight from the flight model.
+export function drawPlane(ctx, width, height, plane, time) {
+  const cx = width / 2;
+  const cy = height * 0.665 + Math.sin(time * 2.1) * 2.2 - plane.pitch * height * 0.045;
+  const unit = Math.min(width, height) / 520;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(plane.roll * 0.82);
+  ctx.scale(unit, unit);
+  const pitchSquash = 1 - Math.abs(plane.pitch) * 0.22;
+  ctx.scale(1, pitchSquash);
+
+  // Lamp wash under the plane.
+  glowDot(ctx, 0, 34, 190, 'rgba(255,180,80,0.20)');
+
+  // Tailplane and fin (behind the fuselage from this chase angle).
+  ctx.fillStyle = '#b8433a';
   ctx.beginPath();
-  ctx.ellipse(0, 3 * s, 9.5 * s, 21 * s, 0, 0, TAU);
-  ctx.fillStyle = body; ctx.fill();
-  ctx.fillStyle = '#c8543f';
-  ctx.fillRect(-9.5 * s, 8 * s, 19 * s, 4.6 * s);
-  // Canopy glass with moon glint.
-  ctx.beginPath(); ctx.ellipse(0, -6 * s, 6.4 * s, 9 * s, 0, 0, TAU);
-  ctx.fillStyle = 'rgba(150,200,240,0.9)'; ctx.fill();
-  ctx.beginPath(); ctx.ellipse(-2.2 * s, -10 * s, 2.2 * s, 4.4 * s, -0.4, 0, TAU);
-  ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.fill();
-  // Mail satchel slung under the belly while any remain.
-  if (S.satchels > 0 && !S.onGround) {
-    ctx.fillStyle = '#8a6b45';
-    ctx.fillRect(-5.5 * s, 15 * s, 11 * s, 8 * s);
-    ctx.fillStyle = '#c8543f';
-    ctx.fillRect(-5.5 * s, 18.4 * s, 11 * s, 1.8 * s);
+  ctx.moveTo(-58, 44); ctx.lineTo(-14, 30); ctx.lineTo(14, 30); ctx.lineTo(58, 44);
+  ctx.lineTo(50, 56); ctx.lineTo(-50, 56);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#d4574c';
+  ctx.beginPath();
+  ctx.moveTo(-7, 52); ctx.lineTo(0, 6); ctx.lineTo(9, 50); ctx.lineTo(3, 60); ctx.lineTo(-4, 60);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f2d492';
+  ctx.beginPath();
+  ctx.arc(1, 30, 5.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Main wing: one broad teal plank with cream tips and rib lines.
+  const wingGrad = ctx.createLinearGradient(-235, 0, 235, 0);
+  wingGrad.addColorStop(0, '#155e63');
+  wingGrad.addColorStop(0.5, '#1f7a7d');
+  wingGrad.addColorStop(1, '#155e63');
+  ctx.fillStyle = wingGrad;
+  ctx.beginPath();
+  ctx.moveTo(-238, 6);
+  ctx.quadraticCurveTo(-120, -16, -26, -12);
+  ctx.lineTo(26, -12);
+  ctx.quadraticCurveTo(120, -16, 238, 6);
+  ctx.quadraticCurveTo(242, 20, 226, 24);
+  ctx.quadraticCurveTo(110, 12, 24, 14);
+  ctx.lineTo(-24, 14);
+  ctx.quadraticCurveTo(-110, 12, -226, 24);
+  ctx.quadraticCurveTo(-242, 20, -238, 6);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(8,40,44,0.55)';
+  ctx.lineWidth = 1.6;
+  for (let i = -5; i <= 5; i++) {
+    if (i === 0) continue;
+    ctx.beginPath();
+    ctx.moveTo(i * 40, -11 + Math.abs(i) * 1.6);
+    ctx.lineTo(i * 40 + (i > 0 ? 4 : -4), 15 + Math.abs(i) * 1.4);
+    ctx.stroke();
   }
-  // Prop disc ahead of the nose (seen edge-on from behind as a shimmer).
-  if (S.throttle > 0.03 || S.speed > 6) {
-    ctx.globalAlpha = 0.16 + S.throttle * 0.14;
-    ctx.beginPath(); ctx.ellipse(0, -19 * s, 24 * s, 3.4 * s, 0, 0, TAU);
-    ctx.fillStyle = '#dfeaff'; ctx.fill();
-    ctx.globalAlpha = 1;
+  // Cream wing tips with the registration stripe.
+  for (const side of [-1, 1]) {
+    ctx.fillStyle = '#f2e3c2';
+    ctx.beginPath();
+    ctx.moveTo(side * 196, -2);
+    ctx.quadraticCurveTo(side * 232, 2, side * 238, 7);
+    ctx.quadraticCurveTo(side * 240, 19, side * 224, 23);
+    ctx.quadraticCurveTo(side * 206, 18, side * 196, 16);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#b8433a';
+    ctx.fillRect(side > 0 ? 204 : -214, 2, 10, 17);
   }
-  // Nav lights: red port, green starboard, white tail strobe.
-  const blink = (t % 1.15) < 0.09;
-  ctx.beginPath(); ctx.arc(-W / 2, -1.5 * s, 2.7 * s, 0, TAU);
-  ctx.fillStyle = '#ff5a4e'; ctx.fill();
-  ctx.beginPath(); ctx.arc(W / 2, -1.5 * s, 2.7 * s, 0, TAU);
-  ctx.fillStyle = '#5aff8a'; ctx.fill();
-  if (blink) {
-    ctx.beginPath(); ctx.arc(0, 24 * s, 3.4 * s, 0, TAU);
-    ctx.fillStyle = '#ffffff'; ctx.fill();
+  // Flaps droop when deployed.
+  if (plane.flaps) {
+    ctx.fillStyle = '#124e52';
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(side * 34, 15);
+      ctx.lineTo(side * 128, 18);
+      ctx.lineTo(side * 124, 31);
+      ctx.lineTo(side * 36, 27);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+
+  // Fuselage: cream teardrop tapering to the tail, teal cheatline.
+  const bodyGrad = ctx.createLinearGradient(-30, 0, 30, 0);
+  bodyGrad.addColorStop(0, '#c9b48c');
+  bodyGrad.addColorStop(0.42, '#f6ecd4');
+  bodyGrad.addColorStop(0.62, '#efe0bd');
+  bodyGrad.addColorStop(1, '#bfa87e');
+  ctx.fillStyle = bodyGrad;
+  ctx.beginPath();
+  ctx.moveTo(0, -64);
+  ctx.quadraticCurveTo(27, -52, 29, -14);
+  ctx.quadraticCurveTo(28, 26, 12, 58);
+  ctx.quadraticCurveTo(0, 68, -12, 58);
+  ctx.quadraticCurveTo(-28, 26, -29, -14);
+  ctx.quadraticCurveTo(-27, -52, 0, -64);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#1f7a7d';
+  ctx.beginPath();
+  ctx.moveTo(-28, 2);
+  ctx.quadraticCurveTo(0, 10, 28, 2);
+  ctx.lineTo(25, 14);
+  ctx.quadraticCurveTo(0, 21, -25, 14);
+  ctx.closePath(); ctx.fill();
+
+  // Cockpit glass with the pilot's silhouette and a lit instrument glow.
+  const glass = ctx.createLinearGradient(0, -52, 0, -18);
+  glass.addColorStop(0, '#bfe0f2');
+  glass.addColorStop(0.55, '#4d7fa8');
+  glass.addColorStop(1, '#274a6e');
+  ctx.fillStyle = glass;
+  ctx.beginPath();
+  ctx.ellipse(0, -34, 17, 21, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(20,26,40,0.88)';
+  ctx.beginPath();
+  ctx.arc(0, -31, 7.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(-8, -26, 16, 12);
+  ctx.fillStyle = '#e8b34b';
+  ctx.fillRect(-8, -38.5, 16, 3.4); // flying cap band
+  glowDot(ctx, 0, -16, 15, 'rgba(255,190,90,0.75)', 0.85);
+  ctx.strokeStyle = 'rgba(240,250,255,0.75)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.ellipse(0, -34, 17, 21, 0, Math.PI * 1.05, Math.PI * 1.55);
+  ctx.stroke();
+
+  // Engine cowling and the blurred propeller disc ahead of the nose.
+  ctx.fillStyle = '#8c3a34';
+  ctx.beginPath();
+  ctx.ellipse(0, -62, 19, 12, 0, 0, Math.PI * 2);
+  ctx.fill();
+  if (plane.engineOn || plane.speed > 12) {
+    ctx.save();
+    ctx.translate(0, -70);
+    ctx.scale(1, 0.34);
+    const disc = ctx.createRadialGradient(0, 0, 8, 0, 0, 88);
+    disc.addColorStop(0, 'rgba(230,225,210,0.05)');
+    disc.addColorStop(0.78, 'rgba(230,225,210,0.16)');
+    disc.addColorStop(0.96, 'rgba(240,235,220,0.34)');
+    disc.addColorStop(1, 'rgba(240,235,220,0)');
+    ctx.fillStyle = disc;
+    ctx.beginPath();
+    ctx.arc(0, 0, 88, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.rotate(plane.propAngle);
+    ctx.fillStyle = 'rgba(70,48,30,0.55)';
+    for (let i = 0; i < 2; i++) {
+      ctx.rotate(Math.PI);
+      ctx.beginPath();
+      ctx.ellipse(44, 0, 44, 6.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+  ctx.fillStyle = '#5a4632';
+  ctx.beginPath();
+  ctx.arc(0, -70, 6, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Struts with paper lanterns — the Lentera Post signature.
+  ctx.strokeStyle = 'rgba(60,44,28,0.9)';
+  ctx.lineWidth = 3;
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(side * 16, 16);
+    ctx.lineTo(side * 92, 2);
+    ctx.stroke();
+    const sway = Math.sin(time * 2.6 + side) * 3 - plane.roll * 9 * side;
+    const lx = side * 92 + sway;
+    const ly = 20;
+    ctx.strokeStyle = 'rgba(60,44,28,0.8)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(side * 92, 4);
+    ctx.lineTo(lx, ly - 11);
+    ctx.stroke();
+    if (plane.lampOn) glowDot(ctx, lx, ly, 44, 'rgba(255,176,72,0.85)', 0.95);
+    const lampGrad = ctx.createRadialGradient(lx - 4, ly - 5, 2, lx, ly, 15);
+    lampGrad.addColorStop(0, plane.lampOn ? '#ffe9bb' : '#9a8a6a');
+    lampGrad.addColorStop(0.7, plane.lampOn ? '#ffb84d' : '#77694f');
+    lampGrad.addColorStop(1, plane.lampOn ? '#e07f24' : '#57492f');
+    ctx.fillStyle = lampGrad;
+    ctx.beginPath();
+    ctx.ellipse(lx, ly, 12.5, 14.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(150,80,20,0.55)';
+    ctx.lineWidth = 1;
+    for (const rib of [-7, 0, 7]) {
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, Math.max(2, 12.5 - Math.abs(rib) * 0.9), 14.5, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      void rib;
+    }
+    ctx.fillStyle = '#7a3b1e';
+    ctx.fillRect(lx - 5, ly - 17, 10, 4);
+    ctx.fillRect(lx - 5, ly + 13, 10, 4);
+  }
+
+  // Navigation lights: red left, green right, white tail strobe.
+  const strobe = (time % 1.4) < 0.09;
+  glowDot(ctx, -236, 12, 26, 'rgba(255,70,60,0.9)', 0.9);
+  glowDot(ctx, 236, 12, 26, 'rgba(80,255,150,0.9)', 0.9);
+  if (strobe) glowDot(ctx, 0, 62, 30, 'rgba(255,255,255,0.95)', 1);
+  ctx.fillStyle = '#ff5040';
+  ctx.beginPath(); ctx.arc(-236, 12, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#50ff96';
+  ctx.beginPath(); ctx.arc(236, 12, 4, 0, Math.PI * 2); ctx.fill();
+
+  // Parcel bay: stacked parcels visible under the fuselage.
+  for (let i = 0; i < plane.parcels; i++) {
+    const px = (i - (plane.parcels - 1) / 2) * 17;
+    ctx.fillStyle = '#b9854d';
+    ctx.fillRect(px - 8, 34, 16, 13);
+    ctx.fillStyle = '#8a5a2e';
+    ctx.fillRect(px - 8, 39.5, 16, 2.6);
+    ctx.fillRect(px - 1.3, 34, 2.6, 13);
+  }
+
+  // Fixed gear legs and spats when the gear is down.
+  if (plane.gearDown) {
+    ctx.strokeStyle = '#3c3428';
+    ctx.lineWidth = 4.5;
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(side * 14, 26);
+      ctx.lineTo(side * 34, 58);
+      ctx.stroke();
+      ctx.fillStyle = '#1f7a7d';
+      ctx.beginPath();
+      ctx.ellipse(side * 36, 63, 9, 13, side * 0.12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#22252c';
+      ctx.beginPath();
+      ctx.ellipse(side * 36, 70, 7, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
   ctx.restore();
 }
 
-// Cockpit furniture for camera 1: glareshield, yoke that moves with input,
-// and a little brass compass ball. Gauges themselves live in hud.js.
-function drawCockpit(ctx, input) {
-  if (CAM.mode !== 1) return;
-  const w = VIEW.w, h = VIEW.h;
-  ctx.save();
-  // Windscreen posts.
-  ctx.fillStyle = '#141c30';
-  ctx.beginPath();
-  ctx.moveTo(0, h); ctx.lineTo(0, h * 0.30); ctx.lineTo(w * 0.075, h * 0.66); ctx.lineTo(w * 0.10, h);
-  ctx.closePath(); ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(w, h); ctx.lineTo(w, h * 0.30); ctx.lineTo(w * 0.925, h * 0.66); ctx.lineTo(w * 0.90, h);
-  ctx.closePath(); ctx.fill();
-  ctx.fillRect(0, 0, w, h * 0.045);
-  // Glareshield + panel.
-  const panelGrad = ctx.createLinearGradient(0, h * 0.70, 0, h);
-  panelGrad.addColorStop(0, '#232f4d'); panelGrad.addColorStop(1, '#0d1526');
-  ctx.beginPath();
-  ctx.moveTo(w * 0.06, h);
-  ctx.lineTo(w * 0.10, h * 0.76);
-  ctx.quadraticCurveTo(w * 0.5, h * 0.685, w * 0.90, h * 0.76);
-  ctx.lineTo(w * 0.94, h);
-  ctx.closePath();
-  ctx.fillStyle = panelGrad; ctx.fill();
-  ctx.strokeStyle = 'rgba(255,196,107,0.35)'; ctx.lineWidth = 1.6; ctx.stroke();
-  // Yoke.
-  const yokeX = w * 0.5 + input.roll * w * 0.018;
-  const yokeY = h * 0.945 - input.pitch * h * 0.018;
-  ctx.save();
-  ctx.translate(yokeX, yokeY);
-  ctx.rotate(input.roll * 0.55);
-  ctx.strokeStyle = '#0a101f'; ctx.lineWidth = 13; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(-w * 0.085, 0); ctx.quadraticCurveTo(0, h * 0.035, w * 0.085, 0); ctx.stroke();
-  ctx.strokeStyle = '#31456e'; ctx.lineWidth = 7;
-  ctx.beginPath(); ctx.moveTo(-w * 0.085, 0); ctx.quadraticCurveTo(0, h * 0.035, w * 0.085, 0); ctx.stroke();
-  ctx.beginPath(); ctx.arc(0, h * 0.012, 12, 0, TAU);
-  ctx.fillStyle = '#c8543f'; ctx.fill();
-  ctx.restore();
-  ctx.restore();
+// Exhaust puffs and speed streaks trailing the plane.
+export class Particles {
+  constructor() { this.items = []; }
+  emit(plane, dt, width, height) {
+    const rate = plane.engineOn ? 26 * plane.throttle + 4 : 2;
+    if (Math.random() < rate * dt) {
+      this.items.push({
+        x: width / 2 + (Math.random() - 0.5) * 26,
+        y: height * 0.665 + 30,
+        vx: (Math.random() - 0.5) * 22 - plane.roll * 60,
+        vy: 66 + Math.random() * 40,
+        life: 0, maxLife: 0.9 + Math.random() * 0.7,
+        size: 5 + Math.random() * 8,
+      });
+    }
+    if (plane.speed > 66 && Math.random() < dt * 22) {
+      const side = Math.random() < 0.5 ? -1 : 1;
+      this.items.push({
+        x: width / 2 + side * (120 + Math.random() * width * 0.32),
+        y: Math.random() * height * 0.75,
+        vx: side * (140 + plane.speed * 2.4),
+        vy: 190 + plane.speed * 2.2,
+        life: 0, maxLife: 0.34,
+        size: 1.6, streak: true,
+      });
+    }
+  }
+  draw(ctx, dt) {
+    this.items = this.items.filter((p) => (p.life += dt) < p.maxLife);
+    for (const p of this.items) {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      const t = p.life / p.maxLife;
+      if (p.streak) {
+        ctx.strokeStyle = `rgba(205,225,255,${0.4 * (1 - t)})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(p.x - p.vx * 0.055, p.y - p.vy * 0.055);
+        ctx.stroke();
+      } else {
+        glowDot(ctx, p.x, p.y, p.size * (1 + t * 2.4), 'rgba(190,200,220,0.5)', 0.16 * (1 - t));
+      }
+    }
+  }
+  burst(width, height, colour = 'rgba(255,190,90,0.8)') {
+    for (let i = 0; i < 46; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const speed = 60 + Math.random() * 260;
+      this.items.push({
+        x: width / 2, y: height * 0.6,
+        vx: Math.cos(a) * speed, vy: Math.sin(a) * speed - 60,
+        life: 0, maxLife: 0.7 + Math.random() * 0.8,
+        size: 3 + Math.random() * 5, colour,
+      });
+    }
+  }
 }
 
-function render(ctx, t, input) {
-  drawSky(ctx, t);
-  drawGround(ctx, t);
-  drawRunway(ctx, t);
-  drawObjects(ctx, t);
-  drawPlane(ctx, t);
-  drawRain(ctx, t);
-  drawCockpit(ctx, input);
-  // Vignette to seat the eye in the frame.
-  const vg = ctx.createRadialGradient(VIEW.w / 2, VIEW.h / 2, VIEW.h * 0.42, VIEW.w / 2, VIEW.h / 2, VIEW.h * 0.95);
-  vg.addColorStop(0, 'rgba(2,6,16,0)');
-  vg.addColorStop(1, 'rgba(2,6,16,0.42)');
-  ctx.fillStyle = vg;
-  ctx.fillRect(0, 0, VIEW.w, VIEW.h);
-}
+export { ISLANDS };
