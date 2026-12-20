@@ -1,431 +1,419 @@
-// Lentera Post — instruments, objective guidance, menu and debrief.
-//
-// Everything the pilot reads is drawn here: a compass tape, airspeed and
-// altitude tapes, an attitude ball, throttle/fuel/hull bars, a chart inset
-// of the archipelago, an off-screen objective arrow, radio subtitles, and
-// the menu / pause / results screens. Amber on deep blue, like a lamp-lit
-// panel; warnings go red and blink.
+// hud.js — the lit instrument panel and mission readouts drawn over the
+// chase view: airspeed, altimeter and heading dials with amber backlight,
+// a compass tape, fuel and hull bars, parcel count, the current delivery
+// card, a miniature archipelago chart, and warnings that flash like real
+// annunciators. Everything is canvas-drawn so screenshots show one scene.
+import { headingDegrees, compassPoint, angleDelta } from './flight.js';
+import { ISLANDS, HOME, distanceTo, bearingTo } from './world.js';
 
-'use strict';
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const AMBER = '#ffb84d';
+const CREAM = '#f4e9d4';
+const DIM = '#c9b896';
 
-const INK = '#eaf2ff', AMBER = '#ffc46b', DIM = 'rgba(190,210,245,0.72)';
-const PANEL = 'rgba(7,14,32,0.58)', PANEL_EDGE = 'rgba(255,196,107,0.32)';
-
-function panel(ctx, x, y, w, h, r = 12) {
+function panel(ctx, x, y, w, h, radius = 12) {
   ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
-  ctx.fillStyle = PANEL; ctx.fill();
-  ctx.strokeStyle = PANEL_EDGE; ctx.lineWidth = 1.2; ctx.stroke();
-}
-function text(ctx, str, x, y, { size = 15, color = INK, align = 'left', weight = 600, spacing = 0 } = {}) {
-  ctx.font = `${weight} ${size}px "Avenir Next", "Segoe UI", system-ui, sans-serif`;
-  ctx.textAlign = align; ctx.textBaseline = 'middle';
-  if (spacing && 'letterSpacing' in ctx) ctx.letterSpacing = spacing + 'px';
-  ctx.fillStyle = color;
-  ctx.fillText(str, x, y);
-  if (spacing && 'letterSpacing' in ctx) ctx.letterSpacing = '0px';
-}
-function fmtTime(sec) {
-  const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
-function fmtDist(m) {
-  return m >= 1000 ? (m / 1000).toFixed(2) + ' km' : Math.round(m) + ' m';
-}
-
-// ---- In-flight HUD ----------------------------------------------------------
-function drawHUD(ctx, t) {
-  const w = VIEW.w, h = VIEW.h;
-  drawCompass(ctx);
-  drawTapes(ctx);
-  drawAttitude(ctx);
-  drawBars(ctx);
-  drawObjective(ctx, t);
-  drawChart(ctx, t);
-  drawMessages(ctx, t);
-  // Centre reticle + flight-path marker.
-  ctx.strokeStyle = 'rgba(234,242,255,0.55)'; ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  ctx.moveTo(w / 2 - 16, h / 2); ctx.lineTo(w / 2 - 5, h / 2);
-  ctx.moveTo(w / 2 + 5, h / 2); ctx.lineTo(w / 2 + 16, h / 2);
-  ctx.moveTo(w / 2, h / 2 - 12); ctx.lineTo(w / 2, h / 2 - 4);
+  ctx.roundRect(x, y, w, h, radius);
+  ctx.fillStyle = 'rgba(8,15,32,0.72)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,184,77,0.4)';
+  ctx.lineWidth = 1.2;
   ctx.stroke();
-  if (!S.onGround && CAM.mode !== 3) {
-    const fpmY = h / 2 + clamp(-S.vy * 3.2, -70, 70);
-    ctx.strokeStyle = AMBER; ctx.lineWidth = 1.8;
-    ctx.beginPath(); ctx.arc(w / 2, fpmY, 7, 0, TAU); ctx.stroke();
+}
+
+// One round gauge: bezel, lit face, tick ring, needle, digital readout.
+function gauge(ctx, cx, cy, r, { label, value, min, max, unit, format, redFrom, ticks = 10 }) {
+  const glow = ctx.createRadialGradient(cx, cy, r * 0.2, cx, cy, r * 1.25);
+  glow.addColorStop(0, 'rgba(255,184,77,0.20)');
+  glow.addColorStop(1, 'rgba(255,184,77,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 1.25, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = '#101c36';
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#8a6a34';
+  ctx.stroke();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(255,217,138,0.65)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r - 3.5, 0, Math.PI * 2);
+  ctx.stroke();
+
+  const start = Math.PI * 0.75;
+  const sweep = Math.PI * 1.5;
+  const frac = clamp((value - min) / (max - min), 0, 1);
+  if (redFrom !== undefined) {
+    const redFrac = clamp((redFrom - min) / (max - min), 0, 1);
     ctx.beginPath();
-    ctx.moveTo(w / 2 - 15, fpmY); ctx.lineTo(w / 2 - 7, fpmY);
-    ctx.moveTo(w / 2 + 7, fpmY); ctx.lineTo(w / 2 + 15, fpmY);
+    ctx.arc(cx, cy, r - 8, start + sweep * redFrac, start + sweep);
+    ctx.strokeStyle = 'rgba(255,84,64,0.85)';
+    ctx.lineWidth = 4;
     ctx.stroke();
   }
-  if (S.stall && !S.onGround && Math.floor(t * 3) % 2 === 0) {
-    text(ctx, 'STALL', w / 2, h * 0.30, { size: 30, color: '#ff6a5e', align: 'center', weight: 800, spacing: 6 });
+  ctx.fillStyle = DIM;
+  ctx.font = `${Math.max(9, r * 0.21)}px Georgia, serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i <= ticks; i++) {
+    const a = start + sweep * (i / ticks);
+    const inner = i % 5 === 0 ? r - 15 : r - 11;
+    ctx.strokeStyle = 'rgba(244,233,212,0.8)';
+    ctx.lineWidth = i % 5 === 0 ? 2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * inner, cy + Math.sin(a) * inner);
+    ctx.lineTo(cx + Math.cos(a) * (r - 6), cy + Math.sin(a) * (r - 6));
+    ctx.stroke();
+    if (i % 5 === 0) {
+      const tickValue = min + (max - min) * (i / ticks);
+      ctx.fillText(String(Math.round(tickValue)), cx + Math.cos(a) * (r - 24), cy + Math.sin(a) * (r - 24));
+    }
   }
-  if (S.onGround && S.speed < ROTATE_SPEED && S.throttle > 0.4) {
-    text(ctx, `Rotate at ${Math.round(ROTATE_SPEED * 1.94)} kt — pull ↑`, w / 2, h * 0.80,
-      { size: 16, color: AMBER, align: 'center' });
-  }
+  // Needle with a counterweight tail.
+  const na = start + sweep * frac;
+  ctx.strokeStyle = AMBER;
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx - Math.cos(na) * r * 0.18, cy - Math.sin(na) * r * 0.18);
+  ctx.lineTo(cx + Math.cos(na) * (r - 13), cy + Math.sin(na) * (r - 13));
+  ctx.stroke();
+  ctx.fillStyle = '#d8c49a';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = CREAM;
+  ctx.font = `600 ${Math.max(13, r * 0.34)}px Georgia, serif`;
+  ctx.fillText(format(value), cx, cy + r * 0.46);
+  ctx.fillStyle = DIM;
+  ctx.font = `${Math.max(8.5, r * 0.19)}px Georgia, serif`;
+  ctx.fillText(`${label} ${unit}`, cx, cy + r * 0.72);
 }
 
-function drawCompass(ctx) {
-  const w = VIEW.w, cx = w / 2, half = 230;
-  panel(ctx, cx - half - 12, 12, half * 2 + 24, 44, 12);
-  const pxPerDeg = 4.6;
-  const hdg = headingDeg(S.heading);
+// Compass tape across the top centre with the target bearing bug.
+function compassTape(ctx, width, plane, targetBearingDeg) {
+  const w = Math.min(460, width * 0.42);
+  const x = width / 2 - w / 2;
+  const y = 14;
+  panel(ctx, x, y, w, 44, 10);
+  const heading = headingDegrees(plane);
+  const pxPerDeg = w / 110;
   ctx.save();
-  ctx.beginPath(); ctx.roundRect(cx - half, 16, half * 2, 36, 9); ctx.clip();
+  ctx.beginPath();
+  ctx.roundRect(x + 3, y + 3, w - 6, 38, 8);
+  ctx.clip();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
   for (let d = -60; d <= 60; d += 5) {
-    const deg = ((hdg + d) % 360 + 360) % 360;
-    const x = cx + d * pxPerDeg;
-    if (deg % 45 === 0) {
-      text(ctx, compassPoint(deg * Math.PI / 180), x, 30, { size: 16, color: AMBER, align: 'center', weight: 800 });
-    } else if (deg % 30 === 0) {
-      text(ctx, String(deg / 10).padStart(2, '0'), x, 32, { size: 12, color: DIM, align: 'center' });
-    } else {
-      ctx.fillStyle = DIM; ctx.fillRect(x - 0.75, 42, 1.5, 6);
+    const deg = ((Math.round(heading / 5) * 5 + d) % 360 + 360) % 360;
+    const offset = ((deg - heading + 540) % 360) - 180;
+    const tx = width / 2 + offset * pxPerDeg;
+    const major = deg % 30 === 0;
+    ctx.strokeStyle = major ? CREAM : 'rgba(201,184,150,0.6)';
+    ctx.lineWidth = major ? 2 : 1;
+    ctx.beginPath();
+    ctx.moveTo(tx, y + 30);
+    ctx.lineTo(tx, y + (major ? 20 : 25));
+    ctx.stroke();
+    if (major) {
+      ctx.fillStyle = deg % 90 === 0 ? AMBER : CREAM;
+      ctx.font = `${deg % 90 === 0 ? '600 ' : ''}13px Georgia, serif`;
+      ctx.fillText(deg % 90 === 0 ? compassPoint(deg) : String(deg / 10).padStart(2, '0'), tx, y + 12);
     }
   }
-  // Objective bug on the tape.
-  const obj = objectivePoint();
-  const bearing = Math.atan2(obj.x - S.x, obj.z - S.z);
-  const relDeg = angDiff(S.heading, bearing) * 180 / Math.PI;
-  if (Math.abs(relDeg) <= 58) {
-    const x = cx + relDeg * pxPerDeg;
+  if (targetBearingDeg !== null && targetBearingDeg !== undefined) {
+    const offset = ((targetBearingDeg - heading + 540) % 360) - 180;
+    const bx = clamp(width / 2 + offset * pxPerDeg, x + 12, x + w - 12);
+    ctx.fillStyle = '#7dffb0';
     ctx.beginPath();
-    ctx.moveTo(x, 50); ctx.lineTo(x - 6, 40); ctx.lineTo(x + 6, 40);
-    ctx.closePath(); ctx.fillStyle = '#ffd98a'; ctx.fill();
-  }
-  ctx.restore();
-  ctx.beginPath();
-  ctx.moveTo(cx, 14); ctx.lineTo(cx - 7, 24); ctx.lineTo(cx + 7, 24);
-  ctx.closePath(); ctx.fillStyle = INK; ctx.fill();
-  text(ctx, `${String(hdg).padStart(3, '0')}°`, cx, 68, { size: 14, color: DIM, align: 'center' });
-}
-
-function tape(ctx, x, y, w, h, value, step, fmt, label, dangerBelow = null) {
-  panel(ctx, x, y, w, h, 12);
-  ctx.save();
-  ctx.beginPath(); ctx.roundRect(x + 3, y + 3, w - 6, h - 6, 9); ctx.clip();
-  const pxPerUnit = (h * 0.5) / (step * 2.2);
-  const base = Math.round(value / step) * step;
-  for (let v = base - step * 3; v <= base + step * 3; v += step) {
-    const yy = y + h / 2 - (v - value) * pxPerUnit;
-    if (yy < y + 8 || yy > y + h - 8) continue;
-    const danger = dangerBelow !== null && v < dangerBelow;
-    ctx.fillStyle = danger ? '#ff6a5e' : DIM;
-    ctx.fillRect(x + w - 16, yy - 0.75, 10, 1.5);
-    text(ctx, fmt(v), x + w - 22, yy, { size: 12.5, color: danger ? '#ff6a5e' : DIM, align: 'right' });
-  }
-  if (dangerBelow !== null) { // red arc below the safe value
-    const yy = y + h / 2 - (dangerBelow - value) * pxPerUnit;
-    ctx.fillStyle = 'rgba(255,90,78,0.30)';
-    ctx.fillRect(x + w - 9, Math.max(y + 4, yy), 5, y + h - 4 - Math.max(y + 4, yy));
-  }
-  ctx.restore();
-  // Readout box.
-  ctx.beginPath(); ctx.roundRect(x + 6, y + h / 2 - 15, w - 12, 30, 7);
-  ctx.fillStyle = 'rgba(10,20,44,0.92)'; ctx.fill();
-  ctx.strokeStyle = AMBER; ctx.lineWidth = 1.4; ctx.stroke();
-  text(ctx, fmt(Math.round(value)), x + w / 2, y + h / 2 + 1, { size: 17, align: 'center', weight: 800 });
-  text(ctx, label, x + w / 2, y + 15, { size: 10.5, color: AMBER, align: 'center', weight: 700, spacing: 2 });
-}
-
-function drawTapes(ctx) {
-  const h = VIEW.h;
-  const knots = S.speed * 1.944;
-  tape(ctx, 18, h * 0.30, 86, h * 0.40, knots, 10, v => String(Math.max(0, v)), 'KNOTS', STALL_SPEED * 1.944);
-  const feet = S.y * 3.281;
-  tape(ctx, VIEW.w - 104, h * 0.30, 86, h * 0.40, feet, 100, v => String(Math.max(0, v)), 'FEET');
-  // Vertical speed, small, above the altimeter so the chart stays clear.
-  const fpm = Math.round(S.vy * 196.85 / 50) * 50;
-  panel(ctx, VIEW.w - 104, h * 0.30 - 50, 86, 40, 10);
-  text(ctx, (fpm > 0 ? '+' : '') + fpm, VIEW.w - 61, h * 0.30 - 35, { size: 15, align: 'center', weight: 800, color: fpm < -700 ? '#ff6a5e' : INK });
-  text(ctx, 'FT/MIN', VIEW.w - 61, h * 0.30 - 19, { size: 9.5, color: AMBER, align: 'center', weight: 700, spacing: 1.5 });
-}
-
-function drawAttitude(ctx) {
-  const cx = 118, cy = VIEW.h - 96, r = 56;
-  ctx.save();
-  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.clip();
-  ctx.translate(cx, cy);
-  ctx.rotate(-S.roll);
-  const pitchPx = clamp(S.pitch * 130, -r, r);
-  ctx.fillStyle = '#2c4a7e'; ctx.fillRect(-r * 1.6, -r * 1.6 + pitchPx, r * 3.2, r * 1.6);
-  ctx.fillStyle = '#4a3a28'; ctx.fillRect(-r * 1.6, pitchPx, r * 3.2, r * 1.6);
-  ctx.fillStyle = '#ffd98a'; ctx.fillRect(-r * 1.6, pitchPx - 1.2, r * 3.2, 2.4);
-  ctx.strokeStyle = 'rgba(234,242,255,0.75)'; ctx.lineWidth = 1.6;
-  for (const a of [-20, -10, 10, 20]) {
-    const yy = pitchPx - a * 2.27, len = Math.abs(a) === 10 ? 17 : 26;
-    ctx.beginPath(); ctx.moveTo(-len, yy); ctx.lineTo(len, yy); ctx.stroke();
-  }
-  ctx.restore();
-  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU);
-  ctx.strokeStyle = PANEL_EDGE; ctx.lineWidth = 2; ctx.stroke();
-  // Fixed aeroplane symbol.
-  ctx.strokeStyle = AMBER; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(cx - 30, cy); ctx.lineTo(cx - 10, cy); ctx.lineTo(cx - 10, cy + 7);
-  ctx.moveTo(cx + 30, cy); ctx.lineTo(cx + 10, cy); ctx.lineTo(cx + 10, cy + 7);
-  ctx.stroke();
-  ctx.beginPath(); ctx.arc(cx, cy, 3, 0, TAU); ctx.fillStyle = AMBER; ctx.fill();
-}
-
-function bar(ctx, x, y, w, label, frac, color, valueText) {
-  text(ctx, label, x, y, { size: 10.5, color: AMBER, weight: 700, spacing: 1.6 });
-  ctx.beginPath(); ctx.roundRect(x + 52, y - 6, w, 12, 6);
-  ctx.fillStyle = 'rgba(120,150,205,0.22)'; ctx.fill();
-  ctx.beginPath(); ctx.roundRect(x + 52, y - 6, Math.max(4, w * clamp(frac, 0, 1)), 12, 6);
-  ctx.fillStyle = color; ctx.fill();
-  text(ctx, valueText, x + 58 + w, y, { size: 12.5, weight: 700 });
-}
-
-function drawBars(ctx) {
-  const x = 196, y = VIEW.h - 138;
-  panel(ctx, x - 14, y - 22, 300, 128, 12);
-  bar(ctx, x, y, 150, 'THR', S.throttle, '#ffd98a', Math.round(S.throttle * 100) + '%');
-  bar(ctx, x, y + 30, 150, 'FUEL', S.fuel / 100, S.fuel < 18 ? '#ff6a5e' : '#8ad8ff', Math.round(S.fuel) + '%');
-  bar(ctx, x, y + 60, 150, 'HULL', S.hull / 100, S.hull < 35 ? '#ff6a5e' : '#9fe8b0', Math.round(S.hull) + '%');
-  const wind = windAt(S.time);
-  const windKt = Math.round(Math.hypot(wind.x, wind.z) * 1.944);
-  const windFrom = compassPoint(Math.atan2(-wind.x, -wind.z));
-  text(ctx, `Wind ${windFrom} ${windKt} kt`, x, y + 90, { size: 12.5, color: DIM });
-}
-
-function drawObjective(ctx, t) {
-  const obj = objectivePoint();
-  const d = Math.hypot(obj.x - S.x, obj.z - S.z);
-  const w = VIEW.w;
-  panel(ctx, w / 2 - 215, 84, 430, 54, 12);
-  const stops = S.route.stops.map((_, i) =>
-    i < S.stopIdx ? '●' : i === S.stopIdx ? '◉' : '○').join(' ');
-  text(ctx, obj.home ? '✦ RETURN HOME' : `✉ ${obj.name.toUpperCase()}`,
-    w / 2, 102, { size: 16.5, color: AMBER, align: 'center', weight: 800, spacing: 1.2 });
-  text(ctx, `${stops}   ${fmtDist(d)}   satchels ${S.satchels}   score ${S.score}   ${fmtTime(S.time)}`,
-    w / 2, 124, { size: 13.5, color: DIM, align: 'center' });
-
-  // Edge arrow when the objective is off-screen or behind.
-  const p = project(obj.x, obj.y + 60, obj.z);
-  const bearing = Math.atan2(obj.x - S.x, obj.z - S.z);
-  const rel = angDiff(CAM.heading, bearing);
-  const onScreen = p && p.x > 70 && p.x < w - 70 && p.y > 150 && p.y < VIEW.h - 70;
-  if (!onScreen) {
-    // Arrow pinned to an ellipse around the centre, pointing outward toward
-    // the objective: rel 0 = ahead (up), +PI/2 = right, PI = behind (down).
-    const cx = w / 2, cy = VIEW.h / 2;
-    const ex = cx + Math.sin(rel) * (w * 0.40);
-    const ey = cy - Math.cos(rel) * (VIEW.h * 0.31);
-    ctx.save();
-    ctx.translate(clamp(ex, 56, w - 56), clamp(ey, 176, VIEW.h - 96));
-    ctx.rotate(Math.atan2(ey - cy, ex - cx));
-    const pulse = 1 + 0.12 * Math.sin(t * 4);
-    ctx.scale(pulse, pulse);
-    ctx.beginPath();
-    ctx.moveTo(17, 0); ctx.lineTo(-9, -11); ctx.lineTo(-4, 0); ctx.lineTo(-9, 11);
+    ctx.moveTo(bx, y + 40);
+    ctx.lineTo(bx - 6, y + 31);
+    ctx.lineTo(bx + 6, y + 31);
     ctx.closePath();
-    ctx.fillStyle = '#ffd98a'; ctx.fill();
-    ctx.strokeStyle = 'rgba(60,36,8,0.85)'; ctx.lineWidth = 1.4; ctx.stroke();
-    ctx.restore();
-  } else if (p) {
-    text(ctx, fmtDist(d), p.x, p.y - 34, { size: 13, color: '#ffd98a', align: 'center', weight: 800 });
-  }
-  // Drop cue from the simulated landing point, so it agrees with the cross
-  // drawn on the ground: green means the satchel lands in the money.
-  if (!obj.home && !S.onGround && d < 1500) {
-    const pred = predictedDropPoint();
-    if (pred) {
-      const err = Math.hypot(pred.x - obj.x, pred.z - obj.z);
-      if (err <= 270) {
-        const cue = err <= 95 ? 'DROP — SPACE' : 'CLOSE — NUDGE THE CROSS IN';
-        text(ctx, cue, w / 2, VIEW.h * 0.66,
-          { size: 19, color: err <= 95 ? '#9fe8b0' : AMBER, align: 'center', weight: 800, spacing: 2 });
-      }
-    }
-  }
-}
-
-function drawChart(ctx, t) {
-  const size = 168, x = VIEW.w - size - 18, y = VIEW.h - size - 18;
-  panel(ctx, x, y, size, size, 12);
-  const scale = (size - 18) / (WORLD.bound * 2);
-  const px = wx => x + size / 2 + wx * scale;
-  const pz = wz => y + size / 2 - wz * scale;
-  ctx.save();
-  ctx.beginPath(); ctx.roundRect(x + 3, y + 3, size - 6, size - 6, 10); ctx.clip();
-  ctx.fillStyle = 'rgba(10,32,64,0.85)';
-  ctx.fillRect(x, y, size, size);
-  for (const isl of ISLANDS) {
-    ctx.beginPath();
-    ctx.ellipse(px(isl.x), pz(isl.z), isl.r * scale * 1.25, isl.r * scale * 1.25, 0, 0, TAU);
-    ctx.fillStyle = isl.home ? 'rgba(255,196,107,0.34)' : 'rgba(52,110,92,0.75)';
     ctx.fill();
-    ctx.beginPath(); ctx.arc(px(isl.lampX), pz(isl.lampZ), 2.2, 0, TAU);
-    ctx.fillStyle = isl.lamp; ctx.fill();
   }
-  // Route line through remaining stops.
-  ctx.strokeStyle = 'rgba(255,217,138,0.65)'; ctx.lineWidth = 1.4;
-  ctx.setLineDash([4, 4]);
+  ctx.restore();
+  // Centre lubber line and digital heading.
+  ctx.fillStyle = AMBER;
   ctx.beginPath();
-  ctx.moveTo(px(S.x), pz(S.z));
-  for (let i = S.stopIdx; i < S.route.stops.length; i++) {
-    const isl = ISLANDS[S.route.stops[i]];
-    ctx.lineTo(px(isl.dropX), pz(isl.dropZ));
-  }
-  ctx.lineTo(px(0), pz(0));
-  ctx.stroke();
-  ctx.setLineDash([]);
-  const obj = objectivePoint();
-  const pulse = 4 + 2 * Math.sin(t * 4);
-  ctx.beginPath(); ctx.arc(px(obj.x), pz(obj.z), pulse, 0, TAU);
-  ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 1.8; ctx.stroke();
-  // Own ship: a little dart, rotated to heading (north up).
-  ctx.save();
-  ctx.translate(px(S.x), pz(S.z));
-  ctx.rotate(S.heading);
-  ctx.beginPath();
-  ctx.moveTo(0, -8); ctx.lineTo(5, 6); ctx.lineTo(0, 3); ctx.lineTo(-5, 6);
+  ctx.moveTo(width / 2, y + 44);
+  ctx.lineTo(width / 2 - 7, y + 56);
+  ctx.lineTo(width / 2 + 7, y + 56);
   ctx.closePath();
-  ctx.fillStyle = INK; ctx.fill();
-  ctx.restore();
-  ctx.restore();
-  text(ctx, 'N', x + size - 14, y + 14, { size: 11, color: AMBER, align: 'center', weight: 800 });
+  ctx.fill();
+  ctx.font = '600 15px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`${String(Math.round(heading)).padStart(3, '0')}° ${compassPoint(heading)}`, width / 2, y + 70);
 }
 
-function drawMessages(ctx, t) {
-  const w = VIEW.w;
-  if (S.messageT > 0 && S.message) {
-    ctx.globalAlpha = clamp(S.messageT / 0.6, 0, 1);
-    panel(ctx, w / 2 - 330, VIEW.h - 74, 660, 42, 12);
-    text(ctx, S.message, w / 2, VIEW.h - 52, { size: 16.5, align: 'center', weight: 700 });
-    ctx.globalAlpha = 1;
-  }
-  if (S.radioT > 0 && S.radio) {
-    ctx.globalAlpha = clamp(S.radioT / 0.8, 0, 1);
-    text(ctx, '📻 ' + S.radio, 24, 40, { size: 14.5, color: '#bfe0ff', weight: 600 });
-    ctx.globalAlpha = 1;
-  }
-  text(ctx, CAM_NAMES[CAM.mode] + ' cam · C', w - 24, 40, { size: 12.5, color: DIM, align: 'right' });
+function bar(ctx, x, y, w, label, fraction, colour, warn) {
+  ctx.fillStyle = DIM;
+  ctx.font = '11px Georgia, serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, x, y);
+  const bx = x + 46;
+  const bw = w - 46;
+  ctx.beginPath();
+  ctx.roundRect(bx, y - 6, bw, 12, 6);
+  ctx.fillStyle = 'rgba(255,255,255,0.10)';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.roundRect(bx + 1.5, y - 4.5, Math.max(0, (bw - 3) * clamp(fraction, 0, 1)), 9, 4.5);
+  ctx.fillStyle = warn ? '#ff6a55' : colour;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,217,138,0.45)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(bx, y - 6, bw, 12, 6);
+  ctx.stroke();
 }
 
-// ---- Screens ----------------------------------------------------------------
-function drawMenu(ctx, t, selected) {
-  const w = VIEW.w, h = VIEW.h;
-  // Dim the live scene behind (menu flies an attract circuit — see main.js).
-  const g = ctx.createLinearGradient(0, 0, 0, h);
-  g.addColorStop(0, 'rgba(4,9,24,0.42)');
-  g.addColorStop(0.6, 'rgba(4,9,24,0.18)');
-  g.addColorStop(1, 'rgba(4,9,24,0.66)');
-  ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
-
-  text(ctx, '✦  L E N T E R A   P O S T  ✦', w / 2, h * 0.155,
-    { size: 54, color: '#fff3da', align: 'center', weight: 800, spacing: 2 });
-  text(ctx, 'Night mail over the archipelago — drop the satchels, ride the wind, land by lamplight.',
-    w / 2, h * 0.155 + 46, { size: 17.5, color: DIM, align: 'center' });
-
-  const cardW = 330, cardH = 168, gap = 26;
-  const totalW = cardW * 3 + gap * 2;
-  ROUTES.forEach((route, i) => {
-    const x = w / 2 - totalW / 2 + i * (cardW + gap);
-    const y = h * 0.40;
-    const active = i === selected;
-    ctx.beginPath(); ctx.roundRect(x, y, cardW, cardH, 16);
-    ctx.fillStyle = active ? 'rgba(24,38,74,0.92)' : 'rgba(7,14,32,0.78)';
+// Miniature chart of the archipelago, north up, plane as a lit arrow.
+function miniChart(ctx, x, y, size, plane, target, routeDone) {
+  panel(ctx, x, y, size, size + 24, 12);
+  ctx.fillStyle = DIM;
+  ctx.font = '11px Georgia, serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('ROUTE 7 CHART', x + 12, y + 15);
+  ctx.fillStyle = AMBER;
+  ctx.textAlign = 'right';
+  ctx.fillText('N ↑', x + size - 12, y + 15);
+  const scale = (size - 26) / 7600;
+  const toMap = (wx, wz) => [x + size / 2 + wx * scale, y + 26 + size / 2 - wz * scale];
+  for (const island of ISLANDS) {
+    const [ix, iy] = toMap(island.x, island.z);
+    const r = Math.max(4, island.radius * scale);
+    const isTarget = target && island === target;
+    const done = routeDone.has(island.name);
+    ctx.beginPath();
+    ctx.arc(ix, iy, r, 0, Math.PI * 2);
+    ctx.fillStyle = isTarget ? 'rgba(255,184,77,0.5)' : done ? 'rgba(110,220,160,0.35)' : 'rgba(90,140,110,0.4)';
     ctx.fill();
-    ctx.strokeStyle = active ? AMBER : PANEL_EDGE;
-    ctx.lineWidth = active ? 2.4 : 1.2; ctx.stroke();
-    if (active) {
-      const glow = ctx.createRadialGradient(x + cardW / 2, y, 10, x + cardW / 2, y, cardW * 0.75);
-      glow.addColorStop(0, 'rgba(255,196,107,0.20)');
-      glow.addColorStop(1, 'rgba(255,196,107,0)');
-      ctx.fillStyle = glow;
-      ctx.fillRect(x - 60, y - 70, cardW + 120, cardH + 90);
+    ctx.strokeStyle = isTarget ? AMBER : 'rgba(201,184,150,0.55)';
+    ctx.lineWidth = isTarget ? 2 : 1;
+    ctx.stroke();
+    ctx.fillStyle = isTarget ? '#ffe2a8' : CREAM;
+    ctx.beginPath();
+    ctx.arc(ix, iy, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+    if (island === HOME) {
+      ctx.fillStyle = DIM;
+      ctx.font = '10px Georgia, serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('HOME', ix, iy + r + 9);
     }
-    text(ctx, route.name, x + cardW / 2, y + 34, { size: 19, color: active ? '#ffd98a' : INK, align: 'center', weight: 800 });
-    text(ctx, `${route.stops.length} islands · par ${fmtTime(route.par)}`, x + cardW / 2, y + 62,
-      { size: 13.5, color: DIM, align: 'center' });
-    wrapText(ctx, route.blurb, x + cardW / 2, y + 92, cardW - 44, 19, { size: 14, color: INK, align: 'center' });
-    const best = bestScore(route.id);
-    text(ctx, best ? `Best ${best}` : 'Not flown yet', x + cardW / 2, y + cardH - 24,
-      { size: 13, color: best ? AMBER : DIM, align: 'center', weight: 700 });
-    text(ctx, String(i + 1), x + 24, y + 26, { size: 15, color: AMBER, weight: 800 });
+  }
+  if (target) {
+    const [tx, ty] = toMap(target.x, target.z);
+    const [px, py] = toMap(plane.x, plane.z);
+    ctx.strokeStyle = 'rgba(125,255,176,0.55)';
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.lineTo(tx, ty);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  const [px, py] = toMap(plane.x, plane.z);
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(plane.heading);
+  ctx.fillStyle = '#ffe2a8';
+  ctx.beginPath();
+  ctx.moveTo(0, -8);
+  ctx.lineTo(5.5, 6);
+  ctx.lineTo(0, 3);
+  ctx.lineTo(-5.5, 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+// Delivery card: where to, what cargo, how far, and the phase of the job.
+function missionCard(ctx, x, y, game) {
+  const w = 268;
+  panel(ctx, x, y, w, 118, 12);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = DIM;
+  ctx.font = '11px Georgia, serif';
+  ctx.fillText(game.phase === 'return' ? 'FINAL LEG' : `DELIVERY ${game.delivered + 1} OF ${game.route.length}`, x + 14, y + 17);
+  ctx.fillStyle = CREAM;
+  ctx.font = '600 19px Georgia, serif';
+  const title = game.target ? game.target.name : 'Pulau Lentera';
+  ctx.fillText(title, x + 14, y + 42);
+  ctx.fillStyle = AMBER;
+  ctx.font = 'italic 13.5px Georgia, serif';
+  const cargo = game.phase === 'return' ? 'bring Si Kunang home' : `cargo: ${game.target.cargo}`;
+  ctx.fillText(cargo, x + 14, y + 64);
+  const dest = game.target || HOME;
+  const dist = distanceTo(game.plane, dest);
+  const bearing = ((bearingTo(game.plane, dest) * 180 / Math.PI) % 360 + 360) % 360;
+  ctx.fillStyle = CREAM;
+  ctx.font = '14px Georgia, serif';
+  ctx.fillText(`${(dist / 1000).toFixed(2)} km · steer ${String(Math.round(bearing)).padStart(3, '0')}°`, x + 14, y + 86);
+  ctx.fillStyle = '#7dffb0';
+  ctx.font = '13px Georgia, serif';
+  const instruction = {
+    ring: 'Thread the glowing approach ring',
+    drop: 'Drop the parcel in the village circle',
+    return: 'Land on the home runway',
+    refuel: 'Roll to a stop to refuel & reload',
+  }[game.phase] || '';
+  ctx.fillText(instruction, x + 14, y + 104);
+}
+
+// Score block, top right: score, parcels aboard, route clock, wind.
+function scoreCard(ctx, width, game) {
+  const w = 218;
+  const x = width - w - 16;
+  panel(ctx, x, 14, w, 104, 12);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = DIM;
+  ctx.font = '11px Georgia, serif';
+  ctx.fillText('SCORE', x + 14, 31);
+  ctx.fillStyle = CREAM;
+  ctx.font = '600 27px Georgia, serif';
+  ctx.fillText(String(game.score).padStart(6, '0'), x + 14, 56);
+  ctx.font = '13.5px Georgia, serif';
+  ctx.fillStyle = AMBER;
+  const parcels = '▣'.repeat(game.plane.parcels) + '▢'.repeat(Math.max(0, 3 - game.plane.parcels));
+  ctx.fillText(`parcels ${parcels}`, x + 14, 82);
+  const mins = Math.floor(game.elapsed / 60);
+  const secs = Math.floor(game.elapsed % 60);
+  ctx.fillStyle = DIM;
+  ctx.textAlign = 'right';
+  ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, x + w - 14, 82);
+  const windDeg = ((game.wind.direction * 180 / Math.PI) % 360 + 360) % 360;
+  ctx.fillText(`wind ${String(Math.round(windDeg)).padStart(3, '0')}°/${game.wind.strength.toFixed(0)}`, x + w - 14, 102);
+  ctx.textAlign = 'left';
+  ctx.fillText(`delivered ${game.delivered}/${game.route.length}`, x + 14, 102);
+}
+
+function annunciators(ctx, width, height, game, time) {
+  const warnings = [];
+  if (game.plane.stalled && !game.plane.onGround) warnings.push(['STALL', '#ff5040']);
+  if (game.plane.fuel < 22 && game.plane.engineOn) warnings.push(['LOW FUEL', '#ffb84d']);
+  if (!game.plane.engineOn && !game.plane.onGround) warnings.push(['ENGINE OUT — GLIDE!', '#ff5040']);
+  if (game.plane.hull < 45) warnings.push(['HULL DAMAGED', '#ff8a5c']);
+  if (game.edgeWarning) warnings.push(['TURN BACK — OPEN SEA', '#ffb84d']);
+  if (!game.plane.gearDown && game.plane.y < 150 && game.plane.verticalSpeed < -2 && !game.plane.onGround) {
+    warnings.push(['GEAR UP', '#ffd98a']);
+  }
+  warnings.forEach(([text, colour], i) => {
+    const flash = Math.sin(time * 7) > -0.25;
+    const w = 250;
+    const x = width / 2 - w / 2;
+    const y = height * 0.2 + i * 40;
+    ctx.globalAlpha = flash ? 1 : 0.45;
+    panel(ctx, x, y, w, 32, 8);
+    ctx.fillStyle = colour;
+    ctx.font = '600 16px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, width / 2, y + 17);
+    ctx.globalAlpha = 1;
+  });
+}
+
+// Direction arrow at screen edge pointing to the current objective when it
+// is off-view, so the pilot is never lost over a dark sea.
+function objectiveArrow(ctx, width, height, game) {
+  const dest = game.phase === 'ring' && game.target ? game.target.ring
+    : game.phase === 'drop' && game.target ? game.target.drop
+    : (game.target || HOME);
+  const relative = angleDelta(game.plane.heading, bearingTo(game.plane, dest));
+  if (Math.abs(relative) < 0.62) return;
+  const side = relative > 0 ? 1 : -1;
+  const x = width / 2 + side * Math.min(width * 0.36, 470);
+  const y = height * 0.42;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(side * Math.PI / 2 + clamp(relative - side * Math.PI / 2, -0.7, 0.7));
+  ctx.fillStyle = 'rgba(125,255,176,0.92)';
+  ctx.beginPath();
+  ctx.moveTo(0, -20);
+  ctx.lineTo(13, 12);
+  ctx.lineTo(0, 5);
+  ctx.lineTo(-13, 12);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#7dffb0';
+  ctx.font = '13px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`${(distanceTo(game.plane, dest) / 1000).toFixed(1)} km`, x, y + 34);
+}
+
+export function drawHud(ctx, width, height, game, time) {
+  const plane = game.plane;
+  const dest = game.target || HOME;
+  const targetBearing = ((bearingTo(plane, dest) * 180 / Math.PI) % 360 + 360) % 360;
+  compassTape(ctx, width, plane, targetBearing);
+  missionCard(ctx, 16, 14, game);
+  scoreCard(ctx, width, game);
+  objectiveArrow(ctx, width, height, game);
+
+  // Bottom-left instrument cluster: speed, altitude, vertical speed.
+  const r = clamp(Math.min(width, height) * 0.085, 44, 66);
+  const baseY = height - r - 18;
+  panel(ctx, 12, baseY - r - 12, r * 6 + 44, r * 2 + 24, 16);
+  gauge(ctx, 24 + r, baseY, r, {
+    label: 'SPEED', unit: 'km/h', min: 0, max: 360, redFrom: 300, ticks: 12,
+    value: plane.speed * 3.6, format: (v) => String(Math.round(v)),
+  });
+  gauge(ctx, 36 + r * 3, baseY, r, {
+    label: 'ALTITUDE', unit: 'm', min: 0, max: 1000, ticks: 10,
+    value: plane.y, format: (v) => String(Math.round(v)),
+  });
+  gauge(ctx, 48 + r * 5, baseY, r, {
+    label: 'CLIMB', unit: 'm/s', min: -20, max: 20, ticks: 8,
+    value: clamp(plane.verticalSpeed, -20, 20),
+    format: (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}`,
   });
 
-  const blink = 0.72 + 0.28 * Math.sin(t * 3.4);
-  panel(ctx, w / 2 - 150, h * 0.40 + 192, 300, 48, 24);
-  ctx.globalAlpha = blink;
-  text(ctx, 'ENTER — take off', w / 2, h * 0.40 + 217, { size: 21, color: '#ffd98a', align: 'center', weight: 800, spacing: 1.5 });
-  ctx.globalAlpha = 1;
-  text(ctx, 'W/S throttle · ↑↓ pitch · ←→ / A D bank · Q/E rudder · SPACE drop satchel · B brake',
-    w / 2, h - 64, { size: 14.5, color: DIM, align: 'center' });
-  text(ctx, 'C camera · P pause · R restart · V sound · or hold the mouse and drag to steer',
-    w / 2, h - 38, { size: 14.5, color: DIM, align: 'center' });
-}
-
-function wrapText(ctx, str, cx, y, maxW, lineH, opts) {
-  const words = str.split(' ');
-  let line = '', yy = y;
-  for (const word of words) {
-    const trial = line ? line + ' ' + word : word;
-    ctx.font = `${opts.weight || 600} ${opts.size}px "Avenir Next", "Segoe UI", system-ui, sans-serif`;
-    if (ctx.measureText(trial).width > maxW && line) {
-      text(ctx, line, cx, yy, opts); yy += lineH; line = word;
-    } else line = trial;
-  }
-  if (line) text(ctx, line, cx, yy, opts);
-  return yy;
-}
-
-function drawPaused(ctx) {
-  ctx.fillStyle = 'rgba(4,9,24,0.55)';
-  ctx.fillRect(0, 0, VIEW.w, VIEW.h);
-  text(ctx, 'PAUSED', VIEW.w / 2, VIEW.h * 0.40, { size: 42, color: '#fff3da', align: 'center', weight: 800, spacing: 8 });
-  text(ctx, 'The lamps wait. P or ESC to fly on · R restart · M menu', VIEW.w / 2, VIEW.h * 0.40 + 52,
-    { size: 16, color: DIM, align: 'center' });
-}
-
-function drawDebrief(ctx, t) {
-  const w = VIEW.w, h = VIEW.h, L = S.landing;
-  ctx.fillStyle = 'rgba(4,9,24,0.52)';
-  ctx.fillRect(0, 0, w, h);
-  const bw = 620, bh = 430, x = w / 2 - bw / 2, y = h / 2 - bh / 2;
-  panel(ctx, x, y, bw, bh, 20);
-  const titles = {
-    complete: '✦ ROUTE COMPLETE ✦',
-    'landed-early': 'BACK ON THE STRIP',
-    ditched: 'DITCHED, BUT AFLOAT',
-    crashed: 'THE SEA KEEPS THE MAIL',
-  };
-  text(ctx, titles[L.kind] || 'SORTIE OVER', w / 2, y + 52,
-    { size: 30, color: L.kind === 'complete' ? '#ffd98a' : INK, align: 'center', weight: 800, spacing: 1.5 });
-  wrapText(ctx, L.text, w / 2, y + 96, bw - 110, 23, { size: 16, color: DIM, align: 'center' });
-
-  const rows = [
-    ['Satchels delivered', `${S.delivered} / ${S.route.stops.length}`],
-    ['Best streak', S.bestCombo > 1 ? `${S.bestCombo} in a row` : '—'],
-    ['Flight time', `${fmtTime(S.time)}  (par ${fmtTime(S.route.par)})`],
-    ['Hull / fuel remaining', `${Math.round(S.hull)}% / ${Math.round(S.fuel)}%`],
+  // Bottom-right: fuel, hull, throttle, configuration lights, chart above.
+  const chartSize = clamp(Math.min(width, height) * 0.24, 132, 196);
+  miniChart(ctx, width - chartSize - 16, height - chartSize - 132, chartSize, plane, game.target, game.routeDone);
+  const bx = width - 252;
+  const by = height - 104;
+  panel(ctx, bx - 12, by - 16, 252, 104, 14);
+  bar(ctx, bx, by, 228, 'FUEL', plane.fuel / 100, '#ffb84d', plane.fuel < 22);
+  bar(ctx, bx, by + 26, 228, 'HULL', plane.hull / 100, '#7dffb0', plane.hull < 45);
+  bar(ctx, bx, by + 52, 228, 'THR', plane.throttle, '#8ac6ff', false);
+  ctx.font = '11.5px Georgia, serif';
+  ctx.textAlign = 'left';
+  const lights = [
+    ['GEAR', plane.gearDown, '#7dffb0'],
+    ['FLAPS', plane.flaps, '#8ac6ff'],
+    ['LAMP', plane.lampOn, '#ffb84d'],
   ];
-  if (L.kind === 'complete') {
-    rows.push(['Time bonus', '+' + L.timeBonus]);
-    rows.push(['Care bonus (hull + fuel)', '+' + (L.hullBonus + L.fuelBonus)]);
-    if (L.allBonus) rows.push(['Every lamp lit', '+' + L.allBonus]);
+  lights.forEach(([label, on, colour], i) => {
+    const lx = bx + i * 76;
+    ctx.beginPath();
+    ctx.arc(lx + 6, by + 76, 5, 0, Math.PI * 2);
+    ctx.fillStyle = on ? colour : 'rgba(255,255,255,0.16)';
+    ctx.fill();
+    ctx.fillStyle = on ? CREAM : DIM;
+    ctx.fillText(label, lx + 16, by + 77);
+  });
+
+  annunciators(ctx, width, height, game, time);
+
+  if (game.paused) {
+    ctx.fillStyle = 'rgba(4,8,20,0.55)';
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = CREAM;
+    ctx.font = '600 44px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Paused — the lanterns wait', width / 2, height / 2 - 10);
+    ctx.font = '17px Georgia, serif';
+    ctx.fillStyle = DIM;
+    ctx.fillText('Press P to resume · arrows pitch & bank · W/S throttle · Space drops', width / 2, height / 2 + 30);
   }
-  let ry = y + 150;
-  for (const [k, v] of rows) {
-    text(ctx, k, x + 64, ry, { size: 15.5, color: DIM });
-    text(ctx, v, x + bw - 64, ry, { size: 15.5, align: 'right', weight: 800 });
-    ry += 31;
-  }
-  ctx.strokeStyle = PANEL_EDGE; ctx.lineWidth = 1.2;
-  ctx.beginPath(); ctx.moveTo(x + 64, ry + 2); ctx.lineTo(x + bw - 64, ry + 2); ctx.stroke();
-  text(ctx, 'SCORE', x + 64, ry + 34, { size: 15, color: AMBER, weight: 800, spacing: 3 });
-  text(ctx, String(S.score), x + bw - 64, ry + 34, { size: 30, color: '#ffd98a', align: 'right', weight: 800 });
-  if (S.isBest && S.score > 0) {
-    const pulse = 0.75 + 0.25 * Math.sin(t * 4);
-    ctx.globalAlpha = pulse;
-    text(ctx, '★ NEW BEST FOR THIS ROUTE ★', w / 2, ry + 66, { size: 14.5, color: '#9fe8b0', align: 'center', weight: 800, spacing: 1.5 });
-    ctx.globalAlpha = 1;
-  }
-  text(ctx, 'ENTER fly again · 1/2/3 choose route · M menu', w / 2, y + bh - 30,
-    { size: 14.5, color: DIM, align: 'center' });
 }
