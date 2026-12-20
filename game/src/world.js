@@ -1,184 +1,248 @@
-// Lentera Post — the archipelago.
-//
-// One home strip, seven lamp-lit islands, open sea between them. Terrain is a
-// sum of soft island domes, flattened where the runway sits, so heightAt() is
-// the single source of truth for rendering, collisions, cargo landings and
-// the altimeter. Everything decorative (houses, palms, boats, clouds, stars)
-// is placed once from a seeded generator: the same archipelago every night,
-// no assets, no network.
+// world.js — the archipelago itself: seven lamp-lit islands on a night sea,
+// their villages, runways, approach rings and parcel drop circles, plus the
+// deterministic scatter (stars, clouds, wave glints) that dresses the scene.
+// Everything is generated from fixed seeds so every flight crosses the same
+// recognisable terrain, and every position is in metres: x east, z north,
+// y up. Sea level is y = 0.
 
-'use strict';
-
-const TAU = Math.PI * 2;
-const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
-const lerp = (a, b, t) => a + (b - a) * t;
-const dist2 = (ax, az, bx, bz) => { const dx = ax - bx, dz = az - bz; return dx * dx + dz * dz; };
-// Shortest signed angle from a to b, in (-PI, PI].
-const angDiff = (a, b) => {
-  let d = (b - a) % TAU;
-  if (d > Math.PI) d -= TAU;
-  if (d < -Math.PI) d += TAU;
-  return d;
-};
-const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
-
-// Deterministic RNG (mulberry32) so the islands never reshuffle between visits.
-function mulberry(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6D2B79F5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+// Small deterministic PRNG (mulberry32) so island shapes, house lights and
+// star fields are identical on every load without shipping any assets.
+export function seededRandom(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-const WORLD = {
-  bound: 4700,          // playable square half-extent, metres
-  ceiling: 950,         // soft service ceiling
-  runway: { x: 0, z: 0, halfLen: 360, halfWid: 26, y: 46, heading: 0 },
-  homeName: 'Pangkalan Lentera',
-};
+export const WORLD_RADIUS = 5200; // soft edge of the chart: warnings, then a gentle turn home
+export const SEA_LEVEL = 0;
 
-// name, centre, dome radius, peak height, lamp colour. The drop point sits a
-// little way from the lighthouse so a good approach lines up over the village.
-const ISLANDS = [
-  { name: 'Pangkalan Lentera', x: 0,     z: 0,     r: 980, h: 62,  lamp: '#ffc46b', home: true },
-  { name: 'Pulau Sinar',       x: -1850, z: 1500,  r: 640, h: 96,  lamp: '#ffd98a' },
-  { name: 'Pulau Ombak',       x: 1700,  z: 2050,  r: 720, h: 118, lamp: '#9fe8ff' },
-  { name: 'Pulau Karang',      x: -2550, z: -950,  r: 580, h: 132, lamp: '#ffb08a' },
-  { name: 'Pulau Senyap',      x: 2350,  z: -1400, r: 680, h: 88,  lamp: '#c8ffb0' },
-  { name: 'Pulau Bintang',     x: 350,   z: 3050,  r: 600, h: 104, lamp: '#e6c8ff' },
-  { name: 'Pulau Arus',        x: -1000, z: -2750, r: 660, h: 92,  lamp: '#8affd8' },
-  { name: 'Pulau Timur',       x: 3050,  z: 650,   r: 560, h: 126, lamp: '#ffe28a' },
+// The seven stops of Night Route 7. `ring` is the glowing approach ring the
+// pilot threads before the drop; `drop` is the village circle on the ground;
+// `runway` (heading in radians, length in metres) allows landing to refuel.
+const ISLAND_DEFS = [
+  { name: 'Pulau Lentera', cargo: 'home depot', x: 0, z: 0, radius: 620, peak: 95, seed: 1103, runwayHeading: 0.0, home: true },
+  { name: 'Kampung Kunang', cargo: 'love letters', x: 1450, z: 1150, radius: 430, peak: 70, seed: 2207, runwayHeading: 0.7 },
+  { name: 'Teluk Bintang', cargo: 'medicine', x: -1250, z: 1750, radius: 500, peak: 120, seed: 3311, runwayHeading: -0.5 },
+  { name: 'Desa Pelita', cargo: 'exam results', x: 2350, z: -650, radius: 380, peak: 55, seed: 4417, runwayHeading: 1.2 },
+  { name: 'Bukit Sinyal', cargo: 'radio valves', x: -2150, z: -950, radius: 560, peak: 165, seed: 5521, runwayHeading: 0.3 },
+  { name: 'Muara Rembulan', cargo: 'wedding cake', x: 750, z: 2850, radius: 460, peak: 80, seed: 6637, runwayHeading: -1.1 },
+  { name: 'Tanjung Fajar', cargo: 'dawn newspapers', x: -450, z: -2550, radius: 520, peak: 105, seed: 7741, runwayHeading: 0.9 },
 ];
 
-// Lighthouse and drop-zone placement per island, filled in below.
-for (let i = 0; i < ISLANDS.length; i++) {
-  const isl = ISLANDS[i];
-  const a = i * 2.39996; // golden-angle scatter, stable and varied
-  isl.lampX = isl.x + Math.cos(a) * isl.r * 0.34;
-  isl.lampZ = isl.z + Math.sin(a) * isl.r * 0.34;
-  isl.dropX = isl.x + Math.cos(a + 1.9) * isl.r * 0.30;
-  isl.dropZ = isl.z + Math.sin(a + 1.9) * isl.r * 0.30;
-}
-
-function rawHeight(x, z) {
-  let h = -14; // seabed
-  for (const isl of ISLANDS) {
-    const d2 = dist2(x, z, isl.x, isl.z);
-    const rr = isl.r * 1.55;
-    if (d2 < rr * rr * 2.2) h += isl.h * Math.exp(-d2 / (isl.r * isl.r * 0.62));
+// Build one island: a wobbly coastline ring, a village of lit houses on the
+// sheltered side, palm/ pine silhouettes, a runway strip and the mission
+// furniture (approach ring + drop circle) derived from its heading.
+function buildIsland(def, index) {
+  const rand = seededRandom(def.seed);
+  const coast = [];
+  const lobes = 3 + Math.floor(rand() * 3);
+  const phase = rand() * Math.PI * 2;
+  for (let i = 0; i < 40; i++) {
+    const a = (i / 40) * Math.PI * 2;
+    const wobble = 1 + 0.16 * Math.sin(a * lobes + phase) + 0.09 * Math.sin(a * 7 + phase * 2);
+    coast.push({ angle: a, r: def.radius * wobble });
   }
-  // Gentle undulation so slopes are not perfect domes.
-  h += 5.5 * Math.sin(x * 0.0016 + z * 0.0011) + 3.5 * Math.cos(z * 0.0023 - x * 0.0009);
-  return h;
-}
-
-function heightAt(x, z) {
-  let h = rawHeight(x, z);
-  // Flatten a generous apron around the home runway so take-off, landing and
-  // the village all share one honest elevation.
-  const rw = WORLD.runway;
-  const dx = Math.max(0, Math.abs(x - rw.x) - rw.halfWid - 90);
-  const dz = Math.max(0, Math.abs(z - rw.z) - rw.halfLen - 130);
-  const d = Math.hypot(dx, dz);
-  if (d < 420) h = lerp(rw.y, h, smooth(d / 420));
-  return h;
-}
-
-for (const isl of ISLANDS) {
-  isl.lampY = heightAt(isl.lampX, isl.lampZ);
-  isl.dropY = Math.max(3, heightAt(isl.dropX, isl.dropZ));
-}
-
-// Three sorties of rising difficulty: more stops, stronger wind, darker sky,
-// tighter par. Route indices refer to ISLANDS (0 is home).
-const ROUTES = [
-  {
-    id: 1, name: 'Route I — First Lanterns', stops: [1, 2, 5],
-    wind: { x: 1.5, z: -1.0 }, gust: 0.6, dark: 0.25, par: 420,
-    blurb: 'Three easy drops in the last of the dusk. Learn the satchel.',
-  },
-  {
-    id: 2, name: 'Route II — Trade Wind', stops: [3, 1, 4, 6],
-    wind: { x: -4.5, z: 2.5 }, gust: 1.8, dark: 0.55, par: 560,
-    blurb: 'Four islands, a real crosswind, and lamps in true dark.',
-  },
-  {
-    id: 3, name: 'Route III — Storm Post', stops: [7, 2, 3, 6, 4],
-    wind: { x: 6.5, z: -5.0 }, gust: 4.2, dark: 0.85, par: 720,
-    blurb: 'Five drops through rain squalls. The mail still goes through.',
-  },
-];
-
-// ---- Seeded decoration -----------------------------------------------------
-const rng = mulberry(20261220);
-const HOUSES = [];   // {x,z,y,rot,size,lit}
-const TREES = [];    // {x,z,y,size,hue}
-const BOATS = [];    // {x,z,rot,phase}
-const CLOUDS = [];   // {x,y,z,size,shade}
-const STARS = [];    // {az, el, size, tw}
-
-for (const isl of ISLANDS) {
-  const houses = isl.home ? 34 : 20;
-  for (let i = 0; i < houses; i++) {
-    // Half the village clusters around the drop green and the lighthouse,
-    // so the objective reads as a place people live, not a bare ring.
-    const clustered = i % 2 === 0;
-    const cx = clustered ? (isl.dropX + isl.lampX) / 2 : isl.x;
-    const cz = clustered ? (isl.dropZ + isl.lampZ) / 2 : isl.z;
-    const a = rng() * TAU, rr = clustered ? 90 + rng() * 260 : isl.r * (0.18 + rng() * 0.5);
-    const x = cx + Math.cos(a) * rr, z = cz + Math.sin(a) * rr;
-    const y = heightAt(x, z);
-    if (y < 5) continue;
-    if (isl.home && Math.abs(x) < 120 && Math.abs(z) < 520) continue; // keep strip clear
-    if (Math.hypot(x - isl.dropX, z - isl.dropZ) < 70) continue;       // keep the green clear
-    HOUSES.push({ x, z, y, rot: rng() * TAU, size: 13 + rng() * 12, lit: 0.45 + rng() * 0.55 });
+  const villageAngle = rand() * Math.PI * 2;
+  const houses = [];
+  for (let i = 0; i < 46; i++) {
+    const a = villageAngle + (rand() - 0.5) * 1.5;
+    const r = def.radius * (0.25 + rand() * 0.5);
+    houses.push({
+      x: def.x + Math.sin(a) * r,
+      z: def.z + Math.cos(a) * r,
+      warm: 0.65 + rand() * 0.35,
+      size: 5 + rand() * 7,
+      flicker: rand() * Math.PI * 2,
+    });
   }
-  for (let i = 0; i < 130; i++) {
-    const a = rng() * TAU, rr = isl.r * Math.sqrt(rng()) * 0.95;
-    const x = isl.x + Math.cos(a) * rr, z = isl.z + Math.sin(a) * rr;
-    const y = heightAt(x, z);
-    if (y < 4 || y > 105) continue;
-    if (isl.home && Math.abs(x) < 90 && Math.abs(z) < 500) continue;
-    TREES.push({ x, z, y, size: 10 + rng() * 14, hue: rng() });
+  const trees = [];
+  for (let i = 0; i < 70; i++) {
+    const a = rand() * Math.PI * 2;
+    const r = def.radius * (0.35 + rand() * 0.58);
+    trees.push({ x: def.x + Math.sin(a) * r, z: def.z + Math.cos(a) * r, h: 14 + rand() * 20, lean: (rand() - 0.5) * 0.35 });
   }
-}
-for (let i = 0; i < 26; i++) {
-  const x = (rng() * 2 - 1) * 4200, z = (rng() * 2 - 1) * 4200;
-  if (heightAt(x, z) > -2) continue;
-  BOATS.push({ x, z, rot: rng() * TAU, phase: rng() * TAU });
-}
-for (let i = 0; i < 70; i++) {
-  CLOUDS.push({
-    x: (rng() * 2 - 1) * 4600, z: (rng() * 2 - 1) * 4600,
-    y: 430 + rng() * 320, size: 260 + rng() * 520, shade: rng(),
-  });
-}
-for (let i = 0; i < 420; i++) {
-  STARS.push({ az: rng() * TAU, el: Math.pow(rng(), 1.6) * 1.35 + 0.03, size: 0.6 + rng() * 1.7, tw: rng() * TAU });
-}
-
-// Runway edge lights, precomputed so the renderer just projects them.
-const RUNWAY_LIGHTS = [];
-for (let z = -WORLD.runway.halfLen; z <= WORLD.runway.halfLen; z += 60) {
-  RUNWAY_LIGHTS.push({ x: -WORLD.runway.halfWid - 4, z });
-  RUNWAY_LIGHTS.push({ x: WORLD.runway.halfWid + 4, z });
-}
-
-function isOnRunway(x, z, pad = 0) {
-  const rw = WORLD.runway;
-  return Math.abs(x - rw.x) <= rw.halfWid + pad && Math.abs(z - rw.z) <= rw.halfLen + pad;
+  const heading = def.runwayHeading;
+  const dirX = Math.sin(heading);
+  const dirZ = Math.cos(heading);
+  const runway = {
+    x: def.x, z: def.z, heading, length: Math.min(560, def.radius * 1.15), width: 34,
+    thresholdX: def.x - dirX * Math.min(560, def.radius * 1.15) * 0.5,
+    thresholdZ: def.z - dirZ * Math.min(560, def.radius * 1.15) * 0.5,
+  };
+  // Approach ring floats on the runway centreline, out over the water, so a
+  // good line through the ring sets up both the drop and a landing.
+  const ringDist = def.radius + 420;
+  const ring = {
+    x: def.x - dirX * ringDist,
+    z: def.z - dirZ * ringDist,
+    y: 150 + (index % 3) * 35,
+    radius: 62,
+    heading,
+  };
+  const drop = {
+    x: def.x + Math.sin(villageAngle) * def.radius * 0.42,
+    z: def.z + Math.cos(villageAngle) * def.radius * 0.42,
+    radius: 95,
+  };
+  return { ...def, index, coast, houses, trees, runway, ring, drop, villageAngle };
 }
 
-// Compass label for a heading in radians (0 = north, clockwise).
-function compassPoint(h) {
-  const pts = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
-  const deg = ((h * 180 / Math.PI) % 360 + 360) % 360;
-  return pts[Math.round(deg / 45) % 8];
+export const ISLANDS = ISLAND_DEFS.map(buildIsland);
+export const HOME = ISLANDS[0];
+
+// Delivery order for a full route: every island except home, nearest-first
+// from the previous stop so the route reads as a sensible night's work.
+export function buildRoute() {
+  const remaining = ISLANDS.slice(1);
+  const route = [];
+  let from = HOME;
+  while (remaining.length) {
+    remaining.sort((a, b) => dist2(from, a) - dist2(from, b));
+    from = remaining.shift();
+    route.push(from);
+  }
+  return route;
 }
-function headingDeg(h) {
-  return Math.round(((h * 180 / Math.PI) % 360 + 360) % 360);
+
+export function dist2(a, b) {
+  const dx = a.x - b.x;
+  const dz = a.z - b.z;
+  return dx * dx + dz * dz;
+}
+
+export function distanceTo(a, b) {
+  return Math.hypot(a.x - b.x, a.z - b.z);
+}
+
+export function bearingTo(from, to) {
+  return Math.atan2(to.x - from.x, to.z - from.z);
+}
+
+// Coastline radius of an island in a given direction (interpolated wobble).
+export function coastRadius(island, angle) {
+  const n = island.coast.length;
+  const t = (((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2) * n;
+  const i = Math.floor(t) % n;
+  const j = (i + 1) % n;
+  const f = t - Math.floor(t);
+  return island.coast[i].r * (1 - f) + island.coast[j].r * f;
+}
+
+// Ground height at a point: a smooth volcanic cone per island, flattened
+// near the runway so landings are possible, 0 over open sea.
+export function terrainHeight(x, z) {
+  let height = 0;
+  for (const island of ISLANDS) {
+    const dx = x - island.x;
+    const dz = z - island.z;
+    const d = Math.hypot(dx, dz);
+    if (d > island.radius * 1.35) continue;
+    const coast = coastRadius(island, Math.atan2(dx, dz));
+    if (d >= coast) continue;
+    const t = 1 - d / coast; // 1 at summit, 0 at shoreline
+    let h = island.peak * Math.pow(t, 1.6);
+    // Flatten a shelf around the runway strip.
+    const along = dx * Math.sin(island.runway.heading) + dz * Math.cos(island.runway.heading);
+    const across = dx * Math.cos(island.runway.heading) - dz * Math.sin(island.runway.heading);
+    if (Math.abs(along) < island.runway.length * 0.62 && Math.abs(across) < 90) {
+      const shelf = 14;
+      const blend = Math.max(0, 1 - Math.abs(across) / 90);
+      h = h * (1 - blend) + shelf * blend;
+    }
+    if (h > height) height = h;
+  }
+  return height;
+}
+
+export function islandAt(x, z) {
+  let best = null;
+  let bestD = Infinity;
+  for (const island of ISLANDS) {
+    const d = Math.hypot(x - island.x, z - island.z);
+    if (d < coastRadius(island, Math.atan2(x - island.x, z - island.z)) && d < bestD) {
+      best = island;
+      bestD = d;
+    }
+  }
+  return best;
+}
+
+// Is the point over a runway strip (with a little margin)? Returns the
+// island whose runway it is, or null. Used for landing/refuel logic.
+export function runwayAt(x, z) {
+  for (const island of ISLANDS) {
+    const dx = x - island.runway.x;
+    const dz = z - island.runway.z;
+    const along = dx * Math.sin(island.runway.heading) + dz * Math.cos(island.runway.heading);
+    const across = dx * Math.cos(island.runway.heading) - dz * Math.sin(island.runway.heading);
+    if (Math.abs(along) <= island.runway.length / 2 && Math.abs(across) <= island.runway.width / 2 + 6) {
+      return island;
+    }
+  }
+  return null;
+}
+
+export const RUNWAY_ELEVATION = 14;
+
+// ---- Sky dressing -------------------------------------------------------
+
+export const STARS = (() => {
+  const rand = seededRandom(90210);
+  const stars = [];
+  for (let i = 0; i < 420; i++) {
+    stars.push({
+      azimuth: rand() * Math.PI * 2,
+      elevation: Math.asin(rand() * 0.98),
+      size: 0.6 + rand() * 1.7,
+      twinkle: rand() * Math.PI * 2,
+      warm: rand() < 0.22,
+    });
+  }
+  return stars;
+})();
+
+export const MOON = { azimuth: 2.35, elevation: 0.62, radius: 0.045 };
+
+// Slow drifting cloud puffs at cruising height; purely visual, they give
+// speed cues when the sea below is dark.
+export const CLOUDS = (() => {
+  const rand = seededRandom(4242);
+  const clouds = [];
+  for (let i = 0; i < 90; i++) {
+    const a = rand() * Math.PI * 2;
+    const r = 500 + rand() * 4600;
+    clouds.push({
+      x: Math.sin(a) * r,
+      z: Math.cos(a) * r,
+      y: 330 + rand() * 260,
+      puff: 90 + rand() * 190,
+      drift: 1.5 + rand() * 3,
+      seed: rand() * 100,
+    });
+  }
+  return clouds;
+})();
+
+// Moon-glitter points scattered on the sea surface.
+export const GLINTS = (() => {
+  const rand = seededRandom(777);
+  const glints = [];
+  for (let i = 0; i < 500; i++) {
+    const a = rand() * Math.PI * 2;
+    const r = 200 + Math.pow(rand(), 0.7) * 4800;
+    glints.push({ x: Math.sin(a) * r, z: Math.cos(a) * r, phase: rand() * Math.PI * 2, len: 14 + rand() * 40 });
+  }
+  return glints;
+})();
+
+// Night wind: a gentle, slowly veering breeze that pushes parcels (and, a
+// little, the plane) off line. Returns metres/second in x/z.
+export function windAt(timeSeconds) {
+  const direction = 0.9 + Math.sin(timeSeconds / 90) * 0.5;
+  const strength = 3.2 + Math.sin(timeSeconds / 47) * 1.6;
+  return { x: Math.sin(direction) * strength, z: Math.cos(direction) * strength, strength, direction };
 }
